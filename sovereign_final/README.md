@@ -65,8 +65,8 @@ the new one before the first start.
 ### Who can open it
 
 The dashboard listens on **this computer only** (`127.0.0.1:8501` in
-`docker-compose.yml`). It has no login unless `DASHBOARD_PASSWORD` is set in
-`.env`, and anyone who can open it can press buttons that spend your paid API
+`docker-compose.yml`). It has no login unless `DASHBOARD_PASSWORD` (one shared
+password) or `SIGNUP_PASSWORD` (an account each, below) is set in `.env`, and anyone who can open it can press buttons that spend your paid API
 credits and read your deal notes and contract drafts (buyer names). To use it
 from a phone or another PC:
 
@@ -101,6 +101,48 @@ Tailscale, a private network between your own devices:
 The dashboard keeps listening on 127.0.0.1 only; nothing is open to the
 internet. If the page loads but stays on "Connecting…", say so — the
 dashboard's start line then needs a setting for the proxy.
+
+### Sharing with friends (an account each)
+
+Several people can use the dashboard, each with their own username and
+password, on the same deals:
+
+1. in `.env`, set `SIGNUP_PASSWORD` to a password only you and they know
+   (12 characters or more), then `docker compose up -d`;
+2. open the dashboard yourself first and make your account under **Create an
+   account**: the first account made is the **admin**;
+3. share the Mac with them over Tailscale: in the admin console
+   (login.tailscale.com) → Machines → the Mac → Share, and send each the
+   invite. They accept with their own free Tailscale account and reach this
+   one machine only, at the same `https://<your-mac-name>.<your-tailnet>.ts.net`
+   address (the Mac must be on and awake);
+4. each opens it, makes an account with the sign-up password and a password
+   of their own;
+5. once everyone has one, remove `SIGNUP_PASSWORD` from `.env` and
+   `docker compose up -d`: sign-up closes, and the accounts keep working.
+
+Everyone sees and works on the same deals: stars, stages, notes, viewings,
+documents and drafts, each marked with who did it. Each person keeps their
+own filters, saved searches, card language and theme. Only the admin runs
+what spends paid API credits or changes what everyone shares: the pipeline
+buttons, Claude (questions, reading deeds and announcements), ScraperAPI,
+Google's satellite pictures and public-transport times, the scoring figures
+(YOUR SITUATION), alert rules, tax rates and erasing a deed. **PORTFOLIO** (the
+flats you own) is shared like the deals: everyone who logs in sees it.
+
+ACCOUNT in the sidebar changes your own password; the admin also makes
+others admin or member, disables, resets a password or deletes an account
+(the last admin can't be removed). With accounts, `DASHBOARD_PASSWORD` is no
+longer used. Five wrong passwords for one username lock that username for 15
+minutes, and 20 across all usernames lock the login for everyone. Forgot the
+admin password? In Terminal, in this folder:
+
+```
+docker compose exec -it dashboard python -m database.accounts reset-password YOURNAME
+```
+
+(`list`, `make-admin NAME`, `disable NAME` and `delete NAME` work the same
+way.)
 
 API keys live in `.env`, which Docker hands to the containers when they start
 (`env_file`). `.dockerignore` keeps it out of the image, so the keys are never

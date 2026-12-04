@@ -90,7 +90,8 @@ def render(v) -> None:
         hist = get_deal_stage_history(pick_id)
         if hist:
             st.markdown("".join(
-                f'<div class="brow"><span class="l">{_local_stamp(h["changed_at"])[0]}</span>'
+                f'<div class="brow"><span class="l">{_local_stamp(h["changed_at"])[0]}'
+                f'{" · " + esc(h["by_user"]) if h.get("by_user") else ""}</span>'
                 f'<span class="v">{esc(h["stage"])}{" — " + esc(h["note"]) if h.get("note") else ""}</span></div>'
                 for h in hist), unsafe_allow_html=True)
         # The deal's checklist, documents and the letter to the správca.

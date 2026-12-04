@@ -361,6 +361,12 @@ BALCONY_RENT_PREMIUM    = 1.03   # balcony / loggia / terrace: +3% (common, mode
 # docker-compose.yml does). Set it in .env before opening the dashboard to a
 # network.
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
+# Accounts (dashboard/login.py): set, the login page asks each person for
+# their own username and password, and "Create an account" makes one for
+# whoever knows this password (the first account is the admin). Remove it
+# once everyone has an account: sign-up closes, the accounts keep working,
+# and DASHBOARD_PASSWORD is no longer used.
+SIGNUP_PASSWORD = os.getenv("SIGNUP_PASSWORD", "")
 
 # ── Telegram alerts (modules/alerts.py) ───────────────────────────────────────
 # After each full run the pipeline messages you new deals, price cuts on the

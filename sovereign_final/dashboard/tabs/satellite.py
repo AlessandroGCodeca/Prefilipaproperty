@@ -114,8 +114,11 @@ def render(v) -> None:
 
         with c2:
             st.markdown('<div class="muted">SATELLITE VIEW</div>', unsafe_allow_html=True)
+            from dashboard import access
             sat, why = None, ""
-            if lat and lng and GMAPS_KEY:
+            # Each picture is a paid Google request: the admin's (dashboard/access.py).
+            paid_ok = access.admin()
+            if lat and lng and GMAPS_KEY and paid_ok:
                 try:
                     sat = satellite_image(float(lat), float(lng))
                 except NoPicture as e:
@@ -129,6 +132,12 @@ def render(v) -> None:
                     log.warning("Satellite image: Google's answer isn't a picture")
             if shown:
                 pass
+            elif lat and lng and GMAPS_KEY and not paid_ok:
+                st.link_button("📡 OPEN SATELLITE (Google Maps)",
+                               f"https://www.google.com/maps?q={lat},{lng}&z=17&t=k",
+                               width="stretch")
+                st.markdown('<div class="muted">The picture on this page is a paid Google '
+                            'request, shown to the admin only.</div>', unsafe_allow_html=True)
             elif lat and lng and GMAPS_KEY:
                 st.link_button("📡 OPEN SATELLITE (Google Maps)",
                                f"https://www.google.com/maps?q={lat},{lng}&z=17&t=k",
@@ -179,7 +188,8 @@ def render(v) -> None:
                         unsafe_allow_html=True)
             html = ""
             for n in notes:
+                by = f' · {esc(n["by_user"])}' if n.get("by_user") else ""
                 html += (f'<div class="brow"><span class="l">{_local_stamp(n.get("created_at"))[0]}'
-                         f' · {n.get("vibe_score") or "—"}/10</span>'
+                         f' · {n.get("vibe_score") or "—"}/10{by}</span>'
                          f'<span class="v">{esc(n.get("note"))}</span></div>')
             st.markdown(html, unsafe_allow_html=True)

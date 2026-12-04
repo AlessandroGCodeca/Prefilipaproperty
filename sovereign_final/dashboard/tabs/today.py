@@ -166,6 +166,17 @@ def _gone_row(g: dict) -> None:
 
 
 # ── Setup checklist (D11) ────────────────────────────────────────────────────
+def _login_ok(dashboard_password: str) -> bool:
+    """Accounts, or one shared password of 12 characters or more."""
+    try:
+        from database import accounts
+        if accounts.count():
+            return True
+    except Exception:
+        pass
+    return len(dashboard_password or "") >= 12
+
+
 def setup_items() -> list[tuple[str, bool, str]]:
     """(what, done, how) for each part of the setup."""
     from config import DASHBOARD_PASSWORD
@@ -184,8 +195,8 @@ def setup_items() -> list[tuple[str, bool, str]]:
         ("Daily-run watcher", bool(env("HEALTHCHECK_URL")), "HEALTHCHECK_URL in .env (healthchecks.io)."),
         ("Backups copied off this computer", bool(env("BACKUP_COPY_DIR")),
          "BACKUP_COPY_DIR in .env: an iCloud or Dropbox folder."),
-        ("A long dashboard password", len(DASHBOARD_PASSWORD or "") >= 12,
-         "DASHBOARD_PASSWORD in .env, 12 characters or more."),
+        ("A login", _login_ok(DASHBOARD_PASSWORD),
+         "Accounts (SIGNUP_PASSWORD in .env) or DASHBOARD_PASSWORD, 12 characters or more."),
         ("Your details in the imprint", not legal.missing(), "OPERATOR_* lines in .env (task U)."),
     ]
 

@@ -11,6 +11,7 @@ import streamlit as st
 
 import markets
 
+from dashboard import access
 from dashboard.fmt import _SHOW, esc
 
 
@@ -38,16 +39,20 @@ def portal_label(market: str, name: str) -> str:
 STRUCTURES = {"Recommended": "best", "Personal": "personal", "s.r.o.": "sro"}
 
 
-def _situation_panel(busy: bool) -> bool:
+def _situation_panel(busy: bool, member: bool = False) -> bool:
     """YOUR SITUATION: the model inputs that are yours (modules/settings),
     typed here instead of in .env. True when a change was saved — the stored
-    scores are then stale and the page re-scores."""
+    scores are then stale and the page re-scores. Everyone's scores use
+    them, so with accounts only the admin changes them (dashboard/access.py)."""
     from modules import settings
     now = settings.current()
     typed = {}
     with st.expander("YOUR SITUATION", icon=":material/person:", expanded=False):
         st.markdown('<div class="muted">Your own figures, used by every score. Saved to '
                     'data/settings.json; they outrank .env.</div>', unsafe_allow_html=True)
+        if member:
+            st.caption("The admin's figures: every score, yours included, uses them. "
+                       "Only the admin changes them.")
         shown_cz = False
         for f in settings.FIELDS:
             if f.market == "cz" and not shown_cz:
@@ -58,7 +63,7 @@ def _situation_panel(busy: bool) -> bool:
             if f.kind == "pct":
                 typed[f.key] = st.number_input(
                     f.label, min_value=f.low * 100, max_value=f.high * 100,
-                    value=float(round(v * 100, 3)), step=0.05, format="%.2f", help=f.help) / 100
+                    value=float(round(v * 100, 3)), step=0.05, format="%.2f", help=f.help, disabled=member) / 100
                 market = {"MORTGAGE_RATE_PA": "sk", "CZ_MORTGAGE_RATE_PA": "cz"}.get(f.key)
                 if market:
                     from modules import market_rates
@@ -66,14 +71,18 @@ def _situation_panel(busy: bool) -> bool:
             elif f.kind == "money":
                 typed[f.key] = float(st.number_input(
                     f.label, min_value=int(f.low), max_value=int(f.high),
-                    value=int(round(v)), step=1000, help=f.help))
+                    value=int(round(v)), step=1000, help=f.help, disabled=member))
             else:
                 typed[f.key] = int(st.number_input(
                     f.label, min_value=int(f.low), max_value=int(f.high),
-                    value=int(v), step=1, help=f.help))
-        if st.button("SAVE AND RE-SCORE", icon=":material/save:", width="stretch", disabled=busy,
+                    value=int(v), step=1, help=f.help, disabled=member))
+        if st.button("SAVE AND RE-SCORE", icon=":material/save:", width="stretch",
+                     disabled=busy or member,
                      help="Saves what changed and re-scores every listing with it "
                           "(the same job as ♻️ RESCORE ALL)."):
+            from dashboard import access
+            if access.refuse():
+                return False
             changed = {k: v for k, v in typed.items() if abs(float(v) - float(now[k])) > 1e-9}
             if not changed:
                 st.caption("Nothing changed.")
@@ -173,7 +182,14 @@ def render() -> SimpleNamespace:
             st.caption(f"{_RUN_ICON[_lvl]} {_m.upper()} · {_txt}")
         _job_panel()
         _busy = jobs.running()
-        do_all   = st.button("RUN EVERYTHING", icon=":material/play_arrow:", type="primary", width="stretch", disabled=_busy,
+        # A member (accounts, dashboard/access.py) sees the steps but can't
+        # start them: they spend paid API credits. actions.dispatch checks again.
+        _member = access.member()
+        _off = _busy or _member
+        if _member:
+            st.caption("Running these steps is the admin's: they spend paid API credits. "
+                       "The 06:00 run keeps the deals up to date.")
+        do_all   = st.button("RUN EVERYTHING", icon=":material/play_arrow:", type="primary", width="stretch", disabled=_off,
                              help="Every step under DAILY RUN, in order: each market's portals, "
                                   "missing details, rent comps, LV check, scoring, location, "
                                   "risk, portal copies — what the 06:00 scheduler runs. Takes "
@@ -186,7 +202,7 @@ def render() -> SimpleNamespace:
             # three abbreviations in a row were cut off ("NEH…"), and the Slovak
             # and Czech Bazoš looked the same.
             _sk_clicks = {_module: st.button(portal_label("sk", _name), key=f"sk_{_module}",
-                                             width="stretch", disabled=_busy)
+                                             width="stretch", disabled=_off)
                           for _name, _module in _scheduler.SCRAPERS["sk"]}
             do_nehnut  = _sk_clicks.get("scraper.nehnutelnosti", False)
             do_bazos   = _sk_clicks.get("scraper.bazos", False)
@@ -197,72 +213,72 @@ def render() -> SimpleNamespace:
             for _name, _module in _cz_portals:
                 _label = portal_label("cz", _name)
                 _cz_clicks.append((st.button(_label, key=f"cz_{_module}", width="stretch",
-                                             disabled=_busy), _label, _name, _module))
+                                             disabled=_off), _label, _name, _module))
             st.markdown('<div class="muted">Then</div>', unsafe_allow_html=True)
-            do_fill  = st.button("FILL MISSING DETAILS", icon=":material/search:", width="stretch", disabled=_busy,
+            do_fill  = st.button("FILL MISSING DETAILS", icon=":material/search:", width="stretch", disabled=_off,
                                  help="Re-read nehnutelnosti listings saved without a price, "
                                       "size or district (one with no price or size can't be "
                                       "scored), retire the ones taken down, then score what "
                                       "it filled in. Bazos / Topreality listings aren't re-read.")
-            do_rent  = st.button("RENT COMPS", icon=":material/apartment:", width="stretch", disabled=_busy,
+            do_rent  = st.button("RENT COMPS", icon=":material/apartment:", width="stretch", disabled=_off,
                                  help="Scrape Slovak (prenájom) and Czech (pronájem) rentals, "
                                       "rebuild the live rents per district / town and re-score "
                                       "the listings whose rate moved — and the Czech ones that "
                                       "waited for a rent figure.")
-            do_lv    = st.button("LV DEBT FILTER", icon=":material/lock:", width="stretch", disabled=_busy)
-            do_addr  = st.button("NORMALIZE ADDRESSES", icon=":material/map:", width="stretch", disabled=_busy,
+            do_lv    = st.button("LV DEBT FILTER", icon=":material/lock:", width="stretch", disabled=_off)
+            do_addr  = st.button("NORMALIZE ADDRESSES", icon=":material/map:", width="stretch", disabled=_off,
                                  help="Run Claude on listings with a blank district to "
                                       "resolve city/district from the raw address, so rent "
                                       "stops defaulting to €6.50/m². Needs ANTHROPIC_API_KEY. "
                                       "Re-score afterwards to apply.")
-            do_desc  = st.button("PARSE DESCRIPTIONS", icon=":material/description:", width="stretch", disabled=_busy,
+            do_desc  = st.button("PARSE DESCRIPTIONS", icon=":material/description:", width="stretch", disabled=_off,
                                  help="Run Claude on un-parsed listing descriptions to "
                                       "extract parking / furnished / condition. Needs "
                                       "ANTHROPIC_API_KEY. Re-score afterwards to apply the "
                                       "parking & furnished rent premiums.")
-            do_cf    = st.button("CASHFLOW SCORE", icon=":material/payments:", width="stretch", disabled=_busy)
-            do_loc   = st.button("LOCATION IQ", icon=":material/location_on:",    width="stretch", disabled=_busy,
+            do_cf    = st.button("CASHFLOW SCORE", icon=":material/payments:", width="stretch", disabled=_off)
+            do_loc   = st.button("LOCATION IQ", icon=":material/location_on:",    width="stretch", disabled=_off,
                                  help="Geocode + transit/amenities + real noise/flood/"
                                       "construction flags. Google when GOOGLE_PLACES_API_KEY "
                                       "is set, OpenStreetMap otherwise.")
-            do_risk  = st.button("RISK BACKFILL", icon=":material/flood:", width="stretch", disabled=_busy,
+            do_risk  = st.button("RISK BACKFILL", icon=":material/flood:", width="stretch", disabled=_off,
                                  help="Give listings located before the real risk data "
                                       "existed their noise / flood / construction answers.")
-            do_dupes = st.button("MERGE PORTAL COPIES", icon=":material/merge:", width="stretch", disabled=_busy,
+            do_dupes = st.button("MERGE PORTAL COPIES", icon=":material/merge:", width="stretch", disabled=_off,
                                  help="Group the same flat listed on several portals.")
 
         # Redoing work the daily run already did, after a rule or a table changed.
         with st.expander("REPAIR DATA", icon=":material/build:", expanded=False):
-            do_rescore = st.button("RESCORE ALL", icon=":material/refresh:",  width="stretch", disabled=_busy,
+            do_rescore = st.button("RESCORE ALL", icon=":material/refresh:",  width="stretch", disabled=_off,
                                    help="Clear all cashflow scores and re-run scoring from "
                                         "scratch. Use after updating rent/tax assumptions.")
-            do_reparse = st.button("RE-PARSE (new fields)", icon=":material/description:", width="stretch", disabled=_busy,
+            do_reparse = st.button("RE-PARSE (new fields)", icon=":material/description:", width="stretch", disabled=_off,
                                    help="Re-run description parsing on listings parsed before "
                                         "floor / elevator / cellar / terrace were kept. Needs "
                                         "ANTHROPIC_API_KEY.")
-            do_tax   = st.button("UPDATE TAX RATES", icon=":material/account_balance:", width="stretch", disabled=_busy,
+            do_tax   = st.button("UPDATE TAX RATES", icon=":material/account_balance:", width="stretch", disabled=_off,
                                  help="Read each Slovak town's flat property-tax rate (daň z "
                                       "bytov) from its own site, apply the new ones, hold "
                                       "anything doubtful for review in the TAX RATES tab, and "
                                       "re-score the listings whose tax moved. Once a year is "
                                       "enough (most ordinances take effect on 1 January).")
-            do_stale = st.button("CLEAN STALE (21d)", icon=":material/cleaning_services:", width="stretch", disabled=_busy,
+            do_stale = st.button("CLEAN STALE (21d)", icon=":material/cleaning_services:", width="stretch", disabled=_off,
                                  help="Retire listings not seen for 21 days — but not those "
                                       "of a portal that has returned nothing on its last runs.")
 
         with st.expander("DIAGNOSTICS", icon=":material/monitor_heart:", expanded=False):
-            do_test  = st.button("TEST SITES", icon=":material/link:",      width="stretch",
+            do_test  = st.button("TEST SITES", icon=":material/link:",      width="stretch", disabled=_member,
                                  help="robots.txt and HTTP status of each Slovak portal.")
-            do_test_cz = (st.button("TEST CZ SITES", icon=":material/link:", width="stretch",
+            do_test_cz = (st.button("TEST CZ SITES", icon=":material/link:", width="stretch", disabled=_member,
                                     help="robots.txt and HTTP status of each Czech portal — "
                                          "the ones read and the ones left out.")
                           if _cz_portals or _scheduler.BLOCKED.get("cz") else False)
-            do_test_tg = st.button("TEST TELEGRAM", icon=":material/send:", width="stretch",
+            do_test_tg = st.button("TEST TELEGRAM", icon=":material/send:", width="stretch", disabled=_member,
                                    help="Send a test message to your Telegram chat "
                                         "(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env).")
 
         # Your own figures; a change re-scores like ♻️ RESCORE ALL.
-        do_rescore = _situation_panel(_busy) or do_rescore
+        do_rescore = _situation_panel(_busy, _member) or do_rescore
 
         st.markdown("---")
         st.markdown("#### FILTERS")
@@ -289,9 +305,10 @@ def render() -> SimpleNamespace:
             _a.button("Apply", key="fl_apply", on_click=_fl.apply_saved,
                       args=(_source_opts, list(STRUCTURES)), disabled=_none, width="stretch")
             _b.button("Alert rule", key="fl_rule", on_click=_fl.alert_rule_from_saved,
-                      disabled=_none, width="stretch",
-                      help="Adds a rule to WORKFLOW → ALERTS from this search: its classes "
-                           "(GREEN, YELLOW), district, size, price and cash-flow filter.")
+                      disabled=_none or _member, width="stretch",
+                      help=access.help_for(
+                          "Adds a rule to WORKFLOW → ALERTS from this search: its classes "
+                          "(GREEN, YELLOW), district, size, price and cash-flow filter."))
             _c.button("Delete", key="fl_delete", on_click=_fl.delete_saved,
                       disabled=_none, width="stretch")
             st.text_input("Save these filters as", key="fl_save_name", max_chars=60,

@@ -6,7 +6,8 @@ The last filters are kept in the database (app_state, key 'filters_last'),
 so a reload, a new session or your phone starts where you left off; each
 filter writes them back when it changes. A saved search is a named set of
 them (table saved_searches): Apply puts it back, and Alert rule turns it
-into a rule of the ALERTS tab.
+into a rule of the ALERTS tab. With accounts, each person has their own of
+both (database/personal.py).
 
 Every value read back is checked against what its widget accepts now (a
 portal no longer read, a price outside the slider) and falls back to the
@@ -47,11 +48,25 @@ _LAST = "filters_last"
 
 def _conn():
     import database
+    from database.personal import APP_STATE, ensure_saved_searches
     conn = database.get_conn()
-    conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
-    conn.execute("CREATE TABLE IF NOT EXISTS saved_searches (name TEXT PRIMARY KEY, "
-                 "filters TEXT NOT NULL, saved_at TEXT NOT NULL)")
+    try:
+        conn.execute(APP_STATE)
+        ensure_saved_searches(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def _me() -> str:
+    from database.personal import actor
+    return actor()
+
+
+def _key(base: str) -> str:
+    from database.personal import key
+    return key(base)
 
 
 def _valid(key: str, value, sources: list[str], structures: list[str]):
@@ -88,7 +103,8 @@ def _read_last() -> dict:
     try:
         conn = _conn()
         try:
-            row = conn.execute("SELECT value FROM app_state WHERE key = ?", (_LAST,)).fetchone()
+            row = conn.execute("SELECT value FROM app_state WHERE key = ?",
+                               (_key(_LAST),)).fetchone()
         finally:
             conn.close()
         return json.loads(row[0]) if row else {}
@@ -121,7 +137,7 @@ def _write(key: str, values: dict) -> None:
 def save_last() -> None:
     """A filter's on_change: remember the filters as they are now."""
     try:
-        _write(_LAST, current())
+        _write(_key(_LAST), current())
     except Exception:            # a read-only or busy database: forget, don't fail
         pass
 
@@ -130,7 +146,8 @@ def save_last() -> None:
 def saved_names() -> list[str]:
     conn = _conn()
     try:
-        return [r[0] for r in conn.execute("SELECT name FROM saved_searches ORDER BY name")]
+        return [r[0] for r in conn.execute("SELECT name FROM saved_searches WHERE owner = ? "
+                                           "ORDER BY name", (_me(),))]
     finally:
         conn.close()
 
@@ -138,7 +155,8 @@ def saved_names() -> list[str]:
 def _saved(name: str) -> dict:
     conn = _conn()
     try:
-        row = conn.execute("SELECT filters FROM saved_searches WHERE name = ?", (name,)).fetchone()
+        row = conn.execute("SELECT filters FROM saved_searches WHERE owner = ? AND name = ?",
+                           (_me(), name)).fetchone()
     finally:
         conn.close()
     return json.loads(row[0]) if row else {}
@@ -152,9 +170,9 @@ def save_as() -> None:
         return
     conn = _conn()
     try:
-        conn.execute("INSERT OR REPLACE INTO saved_searches (name, filters, saved_at) "
-                     "VALUES (?, ?, ?)", (name, json.dumps(current(), ensure_ascii=False),
-                                          datetime.now(timezone.utc).isoformat()))
+        conn.execute("INSERT OR REPLACE INTO saved_searches (owner, name, filters, saved_at) "
+                     "VALUES (?, ?, ?, ?)", (_me(), name, json.dumps(current(), ensure_ascii=False),
+                                             datetime.now(timezone.utc).isoformat()))
         conn.commit()
     finally:
         conn.close()
@@ -180,7 +198,7 @@ def delete_saved() -> None:
         return
     conn = _conn()
     try:
-        conn.execute("DELETE FROM saved_searches WHERE name = ?", (name,))
+        conn.execute("DELETE FROM saved_searches WHERE owner = ? AND name = ?", (_me(), name))
         conn.commit()
     finally:
         conn.close()
@@ -202,8 +220,13 @@ def rule_from(values: dict, name: str) -> dict:
 
 
 def alert_rule_from_saved() -> None:
-    """ALERT RULE: add the picked search to the ALERTS tab's rules."""
+    """ALERT RULE: add the picked search to the ALERTS tab's rules (the
+    admin's: the rules are everyone's)."""
+    from dashboard import access
     from database import get_alert_rules, save_alert_rules
+    if access.member():
+        st.toast(access.ADMIN_ONLY)
+        return
     name = st.session_state.get("fl_saved_pick")
     values = _saved(name) if name else {}
     if not values:

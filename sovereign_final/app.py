@@ -41,8 +41,10 @@ from modules import settings as _settings  # noqa: E402
 _settings.sync()
 _market_rates.sync()
 
-from dashboard import actions, diagnostics, legal, overview, sidebar, style, view  # noqa: E402
-from dashboard.login import logout_button, require_password  # noqa: E402
+from dashboard import (  # noqa: E402
+    account, actions, diagnostics, legal, overview, sidebar, style, view,
+)
+from dashboard.login import logout_button, require_password, resume_session  # noqa: E402
 from dashboard.tabs import (  # noqa: E402
     alert_rules, auctions, backtest, close, compare, deal_pipeline, lv_todo, map_view, portfolio,
     rejected, rent_comps, satellite, snag_list, tax_rates, today, triage, what_if,
@@ -55,6 +57,8 @@ st.set_page_config(
     # "auto": open on desktop, collapsed on a phone where it would cover the page.
     initial_sidebar_state="auto",
 )
+# Who is logged in, before the theme is picked: with accounts it is their own.
+resume_session()
 style.inject()
 # Keyboard users jump past the header and sidebar to the tabs (D13).
 st.markdown('<a class="skip" href="#tabs">Skip to the deals</a>', unsafe_allow_html=True)
@@ -90,6 +94,7 @@ _startup_backfill()
 # ── Sidebar, market, the buttons clicked ──────────────────────────────────────
 sb = sidebar.render()
 logout_button()
+account.render()          # with accounts: your password; the admin manages the others
 view_market = view.pick_market()
 actions.dispatch(sb)
 diagnostics.render(sb)

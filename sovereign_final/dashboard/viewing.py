@@ -111,7 +111,9 @@ def render(l: dict, demo: bool, cz: bool) -> None:
                       f"{seen} condition" + (" as you saw it" if saw["condition"] else
                                              ", from the ad"))
                 + (f" · {len(saw['problems'])} {'problémů' if cz else 'problems ticked'}"
-                   if saw["problems"] else "") + "</div>", unsafe_allow_html=True)
+                   if saw["problems"] else "")
+                + (f" · {'uložil(a)' if cz else 'saved by'} {esc(saw['by_user'])}"
+                   if saw.get("by_user") else "") + "</div>", unsafe_allow_html=True)
 
     # Photos taken there, kept with the deal's documents.
     shots = st.file_uploader("Fotky z prohlídky" if cz else "Photos from the viewing",

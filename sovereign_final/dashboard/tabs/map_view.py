@@ -274,8 +274,11 @@ def render(v) -> None:
         from modules import travel
         t1, t2 = st.columns([3, 2])
         with t1:
-            how = st.radio("Distance", ["Straight line"] + [travel.MODES[m] for m in
-                                                             travel.available_modes()],
+            from dashboard import access
+            # Public transport asks Google (paid): the admin's (dashboard/access.py).
+            modes = [m for m in travel.available_modes()
+                     if access.admin() or travel.provider(m) != "google"]
+            how = st.radio("Distance", ["Straight line"] + [travel.MODES[m] for m in modes],
                            horizontal=True, key="map_how",
                            help="On foot and by car: openrouteservice (ORS_API_KEY) or the "
                                 "public OSRM servers. Public transport needs "

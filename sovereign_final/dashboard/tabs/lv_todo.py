@@ -94,10 +94,11 @@ def render(v) -> None:
         save_lv = b1.button("SAVE LV NUMBERS", key="lv_todo_save", disabled=not changed,
                             width="stretch",
                             help="Store them; the next 🔒 LV DEBT FILTER run checks them.")
+        from dashboard import access
         verify_lv = b2.button("SAVE & VERIFY NOW", key="lv_todo_verify",
-                              disabled=not changed or _busy, width="stretch",
-                              help="Look each one up on the cadastre now, in the "
-                                   "background like the pipeline buttons.")
+                              disabled=not changed or _busy or access.member(), width="stretch",
+                              help=access.help_for("Look each one up on the cadastre now, in "
+                                                   "the background like the pipeline buttons."))
         if save_lv:
             # Storing the numbers is quick and offline; checking them is not.
             from modules.debt_bot import save_flat_lvs
@@ -107,7 +108,7 @@ def render(v) -> None:
                 "success", f"✅ Saved {res['saved']} LV number(s) — the next "
                            f"🔒 LV DEBT FILTER run checks them.")
             st.rerun()
-        if verify_lv:
+        if verify_lv and not access.refuse():
             # A cadastre lookup can retry for minutes; a list of them would
             # freeze the page (audit O7). It runs as a job under the pipeline
             # lock, and the sidebar shows its progress and result.

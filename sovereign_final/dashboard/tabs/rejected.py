@@ -85,7 +85,10 @@ def render(v) -> None:
                     help="Paste a newer výpis z LV of this flat, then RE-VERIFY LV. "
                          "Left blank, the flat has no výpis and rejoins the lists as "
                          "UNVERIFIED.")
-            if st.button("RE-VERIFY LV", key="rej_rv", width="stretch"):
+            from dashboard import access
+            if st.button("RE-VERIFY LV", key="rej_rv", width="stretch",
+                         disabled=access.member(), help=access.help_for(None)) \
+                    and not access.refuse():
                 try:
                     from modules.debt_bot import reverify
                     from database import mark_duplicates

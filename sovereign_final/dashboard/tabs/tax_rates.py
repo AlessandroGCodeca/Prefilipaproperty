@@ -289,7 +289,13 @@ def _tax_rates_tab_cz():
 
 
 def render(v) -> None:
-    """The TAX RATES tab."""
+    """The TAX RATES tab: the admin's (dashboard/access.py). Its buttons read
+    town sites and change the rates every score uses."""
+    from dashboard import access
+    if access.member():
+        st.info("Tax rates are the admin's to update: they change every flat's score. "
+                "The rates in use are on each card, under the yearly costs.")
+        return
     view_market = v.market
     if view_market != "cz":
         _tax_rates_tab()

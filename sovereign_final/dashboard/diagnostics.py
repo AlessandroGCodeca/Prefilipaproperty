@@ -10,7 +10,11 @@ import scheduler as _scheduler
 
 
 def render(sb) -> None:
-    """The answers to the test buttons clicked on this run."""
+    """The answers to the test buttons clicked on this run (the admin's:
+    dashboard/access.py)."""
+    from dashboard import access
+    if access.member():
+        return
     do_test = sb.do_test
     do_test_cz = sb.do_test_cz
     if do_test:

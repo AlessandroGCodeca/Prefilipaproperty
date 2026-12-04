@@ -109,8 +109,10 @@ def render(v) -> None:
             help="On: everything that fits the rules today is noted as already announced. "
                  "Off: the next run messages all of it (ten are listed, the rest counted).")
     with c1:
+        from dashboard import access
         if st.button("💾 SAVE RULES", key="alert_rules_save", width="stretch",
-                     disabled=v.using_demo):
+                     disabled=v.using_demo or access.member(),
+                     help=access.help_for(None)) and not access.refuse():
             n = database.save_alert_rules(rows)
             noted = alerts.note_existing() if only_new else 0
             st.success(f"Saved {n} rule(s)."

@@ -725,6 +725,10 @@ def init_db():
     conn = _db.get_conn()
     try:
         conn.executescript(SQLITE_SCHEMA)
+        # Who made each change, once several people log in (database/personal.py).
+        from database.personal import ensure_by_user
+        for table in ("deal_stage_history", "annotations"):
+            ensure_by_user(conn, table)
         _ensure_dev_project_column(conn)
         _ensure_cashflow_columns(conn)
         _ensure_enrichment_columns(conn)
