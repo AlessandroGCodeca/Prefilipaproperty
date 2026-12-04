@@ -367,9 +367,47 @@ class TestOverpassRetries:
         monkeypatch.setattr(rd.requests, "post", post)
         assert rd.probe_overpass() == [f"{A}: refused (HTTP 406)", f"{B}: OK"]
 
-    def test_the_default_has_a_second_server(self):
+    def test_a_server_that_refuses_is_named_once_and_left_alone(self, monkeypatch,
+                                                                two_servers, caplog):
+        """406 from the main server for every flat of every run (17 Nov-22 Dec)."""
+        post = _Busy([_Resp({}, 406)] + [_Resp({"elements": []})] * 5)
+        monkeypatch.setattr(rd.requests, "post", post)
+        for _ in range(5):
+            assert rd.fetch_osm(LAT, LNG) == []
+        assert post.asked == [A, B, B, B, B, B]
+        assert caplog.text.count("a.example refuses this app (HTTP 406)") == 1
+        rd.reset_osm_pause()                                # the next run asks it again
+        post.script = [_Resp({"elements": []})]
+        assert rd.fetch_osm(LAT, LNG) == [] and post.asked[-1] == A
+
+    def test_nothing_is_asked_once_every_server_refused(self, monkeypatch, two_servers):
+        post = _Busy([_Resp({}, 406), _Resp({}, 403)])
+        monkeypatch.setattr(rd.requests, "post", post)
+        assert [rd.fetch_osm(LAT, LNG) for _ in range(5)] == [None] * 5
+        assert post.asked == [A, B] and two_servers == []
+
+    def test_an_error_page_is_logged_with_its_reason(self, monkeypatch, two_servers, caplog):
+        """A server whose database is down answers 200 with an HTML page; the
+        log said "not JSON" 114 times and never why."""
+        page = _Resp(None)
+        page.json = lambda: (_ for _ in ()).throw(ValueError("no JSON"))
+        page.text = ('<body>\n<p>The data included in this document is from '
+                     'www.openstreetmap.org.</p>\n<p><strong style="color:#FF0000">Error'
+                     '</strong>: runtime error: open64: 2 No such file or directory '
+                     '/opt/osm/db//osm3s_osm_base Unix_Socket::7 </p>\n</body>')
+        monkeypatch.setattr(rd.requests, "post", lambda *a, **k: page)
+        assert rd.fetch_osm(LAT, LNG) is None
+        assert ("a.example: runtime error: open64: 2 No such file or directory "
+                "/opt/osm/db//osm3s_osm_base Unix_Socket::7") in caplog.text
+
+    def test_the_default_servers_allow_an_app(self):
         import config
-        assert len([u for u in config.OVERPASS_URL.split(",") if u.strip()]) >= 2
+        hosts = [u.split("/")[2] for u in config.OVERPASS_URL.split(",")]
+        assert len(hosts) >= 2
+        # The main server refuses this app; its operators ask apps to go elsewhere.
+        assert "overpass-api.de" not in hosts
+        # Private.coffee's address before it was renamed.
+        assert "overpass.kumi.systems" not in hosts
 
 
 def _unanswered(la, ln, p, market="sk"):

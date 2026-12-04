@@ -578,9 +578,14 @@ amenities from OpenStreetMap instead of skipping.
 
 The public Overpass servers are often busy. A busy answer (429, 502, 503, 504,
 a dropped connection) is tried again after 3, 10 and 30 s, alternating between
-the servers in `OVERPASS_URL` (comma-separated; overpass-api.de and Kumi
-Systems' instance by default); a server that refuses (406) is skipped. After
-three points in a row with no answer, Overpass is left alone for 15 minutes.
+the servers in `OVERPASS_URL` (comma-separated). By default these are
+[dresel.systems](https://ovp.dresel.systems/) (Europe) and
+[Private.coffee](https://overpass.private.coffee/) (before:
+overpass.kumi.systems), two free instances whose terms allow use by apps. The
+main server, overpass-api.de, refuses this app (406), and its operators ask
+apps to go elsewhere. A server that refuses is named in the log once and not
+asked again in that run. After three points in a row with no answer, Overpass
+is left alone for 15 minutes.
 A point it didn't answer is not marked as checked: the risk backfill step
 asks it again on the next run (up to 200 a run), least recently asked first.
 When most points of a step got no answer, the step is reported as failed

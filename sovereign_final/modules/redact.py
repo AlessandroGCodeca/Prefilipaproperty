@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from urllib.parse import quote, quote_plus
 
 MASK = "***"
 # A setting is a secret when its name ends with one of these. HEALTHCHECK_URL
@@ -35,11 +36,13 @@ def secret_values(environ=None) -> list[str]:
 
 
 def redact(text, environ=None) -> str:
-    """`text` with every secret value replaced by ***."""
+    """`text` with every secret value replaced by ***, also as a URL carries
+    it: `requests` percent-encodes a key's "/", "+", ":" or "=", so the raw
+    value isn't in the error's text."""
     s = "" if text is None else str(text)
     for v in secret_values(environ):
-        if v in s:
-            s = s.replace(v, MASK)
+        for form in (v, quote_plus(v), quote(v, safe=""), quote(v)):
+            s = s.replace(form, MASK)
     return s
 
 

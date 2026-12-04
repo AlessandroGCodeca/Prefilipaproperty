@@ -312,11 +312,15 @@ SOLID_THRESHOLD        = 45
 # sources, transit and amenities; Nominatim geocodes when there is no Google
 # key; SVP's flood-hazard map service for the Q100 flood area.
 # Overpass: one or more servers, comma-separated, tried in turn when one is
-# busy or refuses (modules/risk_data.fetch_osm). The second is Kumi Systems'
-# public instance, listed with the main one on the OSM wiki's Overpass page.
+# busy or refuses (modules/risk_data.fetch_osm). Both are public instances
+# listed on the OSM wiki's Overpass page whose terms allow use by apps:
+# dresel.systems covers Europe (data a day old, 4 queries at a time),
+# Private.coffee the world (it was overpass.kumi.systems before). The main
+# server, overpass-api.de, is not among them: it refuses this app (406), and
+# its operators ask apps to use another instance.
 OVERPASS_URL      = os.getenv("OVERPASS_URL",
-                              "https://overpass-api.de/api/interpreter,"
-                              "https://overpass.kumi.systems/api/interpreter")
+                              "https://ovp.dresel.systems/api/interpreter,"
+                              "https://overpass.private.coffee/api/interpreter")
 NOMINATIM_URL     = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
 # Nominatim's usage policy asks for a contact address in the request.
 NOMINATIM_EMAIL   = os.getenv("NOMINATIM_EMAIL", "")
