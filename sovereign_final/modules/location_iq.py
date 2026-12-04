@@ -221,14 +221,25 @@ def _assess(lat, lng, precision, market: str):
 
 
 # ── Score Computation ─────────────────────────────────────────────────────────
+def _risk_points(flag, points: int) -> int:
+    """All the points when the risk is known to be absent, none when present,
+    half when unknown (None: OpenStreetMap didn't answer, or the geocode is
+    too vague to judge). Unknown used to earn all of them, so a flat nobody
+    could check outscored one with a real road checked next to it."""
+    if flag is None:
+        return points // 2
+    return 0 if flag else points
+
+
 def compute_score(transit_m, amenity_counts, construction, noise, energy) -> tuple[int, str]:
+    """construction / noise: True, False or None (unknown)."""
     score = 0
     total_amenities = sum(amenity_counts.values())
 
     if transit_m <= TRANSIT_WALK_METERS:       score += POINTS_TRANSIT
     if total_amenities >= 3:                   score += POINTS_AMENITIES
-    if not construction:                       score += POINTS_CONSTRUCTION
-    if not noise:                              score += POINTS_NOISE
+    score += _risk_points(construction, POINTS_CONSTRUCTION)
+    score += _risk_points(noise, POINTS_NOISE)
     if (energy or "").upper() in ("A0","A1","A"): score += POINTS_ENERGY
 
     if noise:              tier = "POOR"
@@ -242,6 +253,35 @@ def compute_score(transit_m, amenity_counts, construction, noise, energy) -> tup
 # ── Main Runner ───────────────────────────────────────────────────────────────
 def _flag(v) -> int | None:
     return None if v is None else int(bool(v))
+
+
+def _known(v) -> bool | None:
+    """A stored 0/1/NULL flag as True/False/None."""
+    return None if v is None else bool(v)
+
+
+class OsmUnreachable(RuntimeError):
+    """Most points of a step got no answer from OpenStreetMap: the step's
+    rows are written, but it reports a failure instead of "✅ N scored"."""
+
+
+def _risks_final(risk: dict, precision: str) -> bool:
+    """Whether a point's risk answers are final, so it needn't be asked
+    again: a vague geocode never gets any; a precise one needs
+    OpenStreetMap's construction and noise answers."""
+    if precision not in risk_data.PRECISE:
+        return True
+    return risk.get("construction") is not None and risk.get("noise") is not None
+
+
+def _check_osm(step: str, asked: int, unanswered: int, done_text: str) -> None:
+    """Raise OsmUnreachable when OpenStreetMap left most of `asked` points
+    without an answer (at least 3 asked)."""
+    if asked >= 3 and unanswered * 2 > asked:
+        raise OsmUnreachable(
+            f"{done_text}, but OpenStreetMap (Overpass) didn't answer for {unanswered} of "
+            f"{asked}: their noise and construction are unknown (half points) and are asked "
+            f"again on the next run. Check: python -m modules.risk_data probe")
 
 
 def run_location_scoring(progress_callback=None, limit: int | None = 200,
@@ -268,7 +308,9 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
     provider = {"mapy": "Mapy.com", "google": "Google", "nominatim": "OpenStreetMap"}[
         providers(market="sk")[0]]
     log.info(f"📍 Scoring {len(listings)} locations ({provider})...")
+    risk_data.reset_osm_pause()
     scored = 0
+    asked = unanswered = 0
     tier_emoji = {"PRIME":"⭐","SOLID":"✅","STANDARD":"🟡","POOR":"🔴"}
 
     for i, row in enumerate(listings):
@@ -296,6 +338,8 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
             continue
 
         risk = _assess(lat, lng, precision, mkt)
+        asked += 1
+        unanswered += risk.get("osm_ok") is False
         if GOOGLE_API_KEY:
             transit   = nearest_transit(lat, lng)
             amenities = count_amenities(lat, lng)
@@ -305,8 +349,9 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
             amenities = {k: risk[k] or 0 for k in
                          ("grocery_count", "pharmacy_count", "school_count")}
         ind, ind_name = is_industrial(dist) if mkt == "sk" else is_industrial(dist, mkt)
-        score, tier  = compute_score(transit, amenities, bool(risk["construction"]),
-                                     bool(risk["noise"]), energy)
+        score, tier  = compute_score(transit, amenities, risk["construction"],
+                                     risk["noise"], energy)
+        now = datetime.now(timezone.utc).isoformat()
 
         upsert_location({
             "listing_id":           lid,
@@ -324,13 +369,16 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
             "flood_zone":           _flag(risk["flood"]),
             "flood_detail":         risk["flood_detail"],
             "geo_precision":        precision,
-            "risk_checked_at":      datetime.now(timezone.utc).isoformat(),
+            # Only answers that are final: a point OpenStreetMap didn't
+            # answer stays due, and run_risk_backfill asks it again.
+            "risk_checked_at":      now if _risks_final(risk, precision) else None,
+            "risk_tried_at":        now,
             "walkability_score":    score,
             "industrial_zone":      int(ind),
             "industrial_zone_name": ind_name,
             "location_score":       score,
             "location_tier":        tier,
-            "scored_at":            datetime.now(timezone.utc).isoformat(),
+            "scored_at":            now,
         })
 
         e = tier_emoji.get(tier, "")
@@ -343,23 +391,34 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
         time.sleep(SCRAPE_DELAY_SEC)
 
     log.info(f"✅ Location scoring done. {scored} scored.")
+    _check_osm("Location IQ", asked, unanswered, f"{scored} scored")
     return scored
 
 
 def run_risk_backfill(limit: int = 100, progress_callback=None,
                       market: str | None = None) -> int:
-    """Give rows scored before the real risk data existed their noise, flood
-    and construction answers. Those rows hold a stored False for each (the old
-    stubs' answer), and no record of how precise their geocode was. The
-    portal's own map pin is used when the listing has one, as in
-    run_location_scoring; otherwise the address is geocoded again to learn the
-    precision before anything is judged. The location score and tier were
-    computed from the stubs' answers, so they are recomputed from the new
-    flags with the stored transit and amenity facts."""
+    """Give location rows their noise, flood and construction answers: rows
+    from before the real risk data existed (a stored False for each, no
+    record of the geocode's precision), and rows OpenStreetMap didn't answer
+    for. A row that knows its point and precision is asked about that point
+    again; an older one uses the portal's map pin when the listing has one, as
+    in run_location_scoring, or geocodes the address again to learn the
+    precision before anything is judged. The location score and tier are
+    recomputed from the new flags with the stored transit and amenity facts.
+
+    First, every row with an unknown flag is re-scored from what it stores
+    (half points for unknown, compute_score), so the rows nobody can check
+    follow the same rule as the new ones."""
+    from database import rescore_unknown_risk_locations
+    rescored = rescore_unknown_risk_locations(compute_score)
+    if rescored:
+        log.info(f"   {rescored} location score(s) redone: unknown noise or construction "
+                 "now earns half its points")
     rows = get_location_rows_missing_risk(limit)
     if market is not None:
         rows = [r for r in rows if (r.get("market") or "sk") == market]
-    done = 0
+    risk_data.reset_osm_pause()
+    done = asked = unanswered = 0
     for i, row in enumerate(rows):
         if progress_callback:
             progress_callback(i + 1, len(rows), (row.get("address_raw") or "")[:50])
@@ -367,6 +426,10 @@ def run_risk_backfill(limit: int = 100, progress_callback=None,
         mkt = row.get("market") or "sk"
         if row.get("coords_source") == "listing" and row.get("listing_lat") is not None:
             lat, lng, precision = row["listing_lat"], row["listing_lng"], "street"
+        elif row.get("geo_precision") and row.get("lat") is not None:
+            # Located by this version already: the same point, no new
+            # (possibly paid) geocode.
+            lat, lng, precision = row["lat"], row["lng"], row["geo_precision"]
         else:
             lat, lng, precision = _geocode(addr, mkt)
             if lat is None:
@@ -374,11 +437,13 @@ def run_risk_backfill(limit: int = 100, progress_callback=None,
         if lat is None:
             continue
         risk = _assess(lat, lng, precision, mkt)
+        asked += 1
+        unanswered += risk.get("osm_ok") is False
         transit = row.get("nearest_transit_m")
         score, tier = compute_score(
             9999.0 if transit is None else transit,
             {"amenities": row.get("amenity_count") or 0},
-            bool(risk["construction"]), bool(risk["noise"]), row.get("energy_class"))
+            risk["construction"], risk["noise"], row.get("energy_class"))
         update_location_risk(row["listing_id"], {
             "construction_risk":   _flag(risk["construction"]),
             "construction_detail": risk["construction_detail"],
@@ -392,9 +457,10 @@ def run_risk_backfill(limit: int = 100, progress_callback=None,
             "location_score":      score,
             "location_tier":       tier,
             "walkability_score":   score,
-        })
+        }, checked=_risks_final(risk, precision))
         done += 1
         time.sleep(1.0)
+    _check_osm("Risk backfill", asked, unanswered, f"{done} listings")
     return done
 
 

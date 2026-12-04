@@ -311,7 +311,12 @@ SOLID_THRESHOLD        = 45
 # Open data, no keys. OpenStreetMap via Overpass for construction sites, noise
 # sources, transit and amenities; Nominatim geocodes when there is no Google
 # key; SVP's flood-hazard map service for the Q100 flood area.
-OVERPASS_URL      = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Overpass: one or more servers, comma-separated, tried in turn when one is
+# busy or refuses (modules/risk_data.fetch_osm). The second is Kumi Systems'
+# public instance, listed with the main one on the OSM wiki's Overpass page.
+OVERPASS_URL      = os.getenv("OVERPASS_URL",
+                              "https://overpass-api.de/api/interpreter,"
+                              "https://overpass.kumi.systems/api/interpreter")
 NOMINATIM_URL     = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
 # Nominatim's usage policy asks for a contact address in the request.
 NOMINATIM_EMAIL   = os.getenv("NOMINATIM_EMAIL", "")

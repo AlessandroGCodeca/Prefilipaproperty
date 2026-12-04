@@ -155,6 +155,42 @@ def test_each_known_refusal_names_its_fix(said, fix):
     assert fix in satellite.why_no_picture(403, said)
 
 
+def test_a_refusal_for_the_accounts_region_is_not_asked_again_for_a_day(monkeypatch, caplog):
+    """Google: "satellite and hybrid map types are not available for your
+    account and region". No key setting lifts it: the page says so, and it
+    isn't requested (or logged) on every look."""
+    import logging
+    import time
+    import requests
+    from dashboard.tabs import satellite
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", KEY)
+    monkeypatch.setattr(satellite, "_standing", None)
+    satellite.satellite_image.clear()
+    asked = []
+
+    def get(url, params=None, timeout=None):
+        asked.append(url)
+        return type("R", (), {"status_code": 403, "content": b"",
+                              "headers": {"content-type": "text/plain"},
+                              "text": "The satellite and hybrid map types are not available "
+                                      "for your account and region."})()
+    monkeypatch.setattr(requests, "get", get)
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            with pytest.raises(satellite.NoPicture) as e:
+                satellite.satellite_image(48.15, 17.11)
+    assert len(asked) == 1 and caplog.text.count("Satellite image:") == 1
+    assert "no setting of the key changes that" in str(e.value)
+    assert "OPEN SATELLITE" in str(e.value)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + satellite.STANDING_REFUSAL_S + 1)
+    with pytest.raises(satellite.NoPicture):
+        satellite.satellite_image(48.15, 17.11)
+    assert len(asked) == 2                                     # a day later: asked again
+    monkeypatch.setattr(satellite, "_standing", None)
+    satellite.satellite_image.clear()
+
+
 def _png() -> bytes:
     import io
     from PIL import Image

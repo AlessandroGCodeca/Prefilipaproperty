@@ -322,7 +322,7 @@ def upsert_location(data: dict):
              walkability_score, industrial_zone, industrial_zone_name,
              location_score, location_tier, scored_at,
              construction_detail, noise_detail, flood_detail,
-             geo_precision, risk_checked_at)
+             geo_precision, risk_checked_at, risk_tried_at)
             VALUES
             (:listing_id,:lat,:lng,:nearest_transit_m,:amenity_count,
              :grocery_count,:pharmacy_count,:school_count,
@@ -330,7 +330,7 @@ def upsert_location(data: dict):
              :walkability_score,:industrial_zone,:industrial_zone_name,
              :location_score,:location_tier,:scored_at,
              :construction_detail,:noise_detail,:flood_detail,
-             :geo_precision,:risk_checked_at)
+             :geo_precision,:risk_checked_at,:risk_tried_at)
         """, {**dict.fromkeys(_LOCATION_NEW_COLUMNS), **data})
         # Mirror coordinates onto the listing row — the dashboard (satellite view,
         # MAPS buttons) reads l["lat"]/l["lng"] via get_all_active's l.*, and
@@ -362,25 +362,34 @@ def upsert_location(data: dict):
 
 
 def get_location_rows_missing_risk(limit: int = 100) -> list[dict]:
-    """Location rows written before real risk data existed (risk_checked_at
-    NULL) for active listings the location step scores — LV PASS and
-    UNVERIFIED, as in get_unscored_location. Carries the listing's own map pin
-    (listing_lat/listing_lng, coords_source) and the stored transit and
-    amenity facts, so the score can be recomputed with the new flags."""
+    """Location rows whose risk answers are still to come, for active listings
+    the location step scores — LV PASS and UNVERIFIED, as in
+    get_unscored_location: rows written before real risk data existed, and
+    rows OpenStreetMap didn't answer for (risk_checked_at NULL, or stamped
+    "OSM unreachable" by a version that marked them checked all the same).
+    Least recently asked first, so a point that never gets an answer doesn't
+    hold the others back. Carries the listing's own map pin (listing_lat/
+    listing_lng, coords_source), the stored point and its precision, and the
+    stored transit and amenity facts, so the score can be recomputed with the
+    new flags."""
     conn = _db.get_conn()
     try:
         _ensure_location_columns(conn)
         _ensure_enrichment_columns(conn)
         _ensure_market_columns(conn)
         rows = conn.execute("""
-            SELECT lc.listing_id, lc.lat, lc.lng,
+            SELECT lc.listing_id, lc.lat, lc.lng, lc.geo_precision,
                    lc.nearest_transit_m, lc.amenity_count,
                    l.address_raw, l.district, l.energy_class,
                    l.lat AS listing_lat, l.lng AS listing_lng, l.coords_source,
                    l.market
             FROM location_scores lc JOIN listings l ON l.id = lc.listing_id
-            WHERE lc.risk_checked_at IS NULL AND l.is_active = 1
+            WHERE (lc.risk_checked_at IS NULL
+                   OR lc.construction_detail = 'OSM unreachable'
+                   OR lc.noise_detail = 'OSM unreachable')
+              AND l.is_active = 1
               AND l.lv_status IN ('PASS', 'UNVERIFIED')
+            ORDER BY lc.risk_tried_at IS NOT NULL, lc.risk_tried_at, lc.rowid
             LIMIT ?
         """, (limit,)).fetchall()
     finally:
@@ -388,11 +397,13 @@ def get_location_rows_missing_risk(limit: int = 100) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def update_location_risk(listing_id: str, risk: dict) -> None:
+def update_location_risk(listing_id: str, risk: dict, checked: bool = True) -> None:
     """Write construction / noise / flood answers (and the geocode precision
     they were judged at) onto an existing location row. lat/lng, and the
     location score and tier recomputed from the new flags, are written when
-    given and kept otherwise."""
+    given and kept otherwise. `checked` False: the answers are incomplete
+    (OpenStreetMap didn't answer), so the row stays due for another try."""
+    now = datetime.now(timezone.utc).isoformat()
     conn = _db.get_conn()
     try:
         _ensure_location_columns(conn)
@@ -403,6 +414,7 @@ def update_location_risk(listing_id: str, risk: dict) -> None:
                 noise_flag=:noise_flag, noise_detail=:noise_detail,
                 flood_zone=:flood_zone, flood_detail=:flood_detail,
                 geo_precision=:geo_precision, risk_checked_at=:risk_checked_at,
+                risk_tried_at=:risk_tried_at,
                 lat=COALESCE(:lat, lat), lng=COALESCE(:lng, lng),
                 location_score=COALESCE(:location_score, location_score),
                 location_tier=COALESCE(:location_tier, location_tier),
@@ -411,10 +423,43 @@ def update_location_risk(listing_id: str, risk: dict) -> None:
         """, {"lat": None, "lng": None, "location_score": None,
               "location_tier": None, "walkability_score": None,
               **risk, "listing_id": listing_id,
-              "risk_checked_at": datetime.now(timezone.utc).isoformat()})
+              "risk_checked_at": now if checked else None, "risk_tried_at": now})
         conn.commit()
     finally:
         conn.close()
+
+
+def rescore_unknown_risk_locations(compute) -> int:
+    """Recompute location_score and location_tier (and walkability_score)
+    with `compute(transit_m, amenities, construction, noise, energy)` for
+    every location row whose construction or noise is unknown, from what the
+    row stores. Returns how many rows changed."""
+    conn = _db.get_conn()
+    try:
+        _ensure_location_columns(conn)
+        rows = conn.execute("""
+            SELECT lc.listing_id, lc.nearest_transit_m, lc.amenity_count,
+                   lc.construction_risk, lc.noise_flag, lc.location_score,
+                   lc.location_tier, l.energy_class
+            FROM location_scores lc JOIN listings l ON l.id = lc.listing_id
+            WHERE lc.construction_risk IS NULL OR lc.noise_flag IS NULL
+        """).fetchall()
+        changed = 0
+        for r in rows:
+            transit = r["nearest_transit_m"]
+            score, tier = compute(
+                9999.0 if transit is None else transit, {"amenities": r["amenity_count"] or 0},
+                None if r["construction_risk"] is None else bool(r["construction_risk"]),
+                None if r["noise_flag"] is None else bool(r["noise_flag"]), r["energy_class"])
+            if (score, tier) != (r["location_score"], r["location_tier"]):
+                conn.execute("UPDATE location_scores SET location_score=?, location_tier=?, "
+                             "walkability_score=? WHERE listing_id=?",
+                             (score, tier, score, r["listing_id"]))
+                changed += 1
+        conn.commit()
+    finally:
+        conn.close()
+    return changed
 
 
 def get_unscored_cashflow(market: str | None = None):

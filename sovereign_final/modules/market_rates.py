@@ -123,19 +123,52 @@ def fetch_sk(get=None) -> dict:
     return {"rate": rate, "period": period, "source": f"ECB {ECB_SERIES}"}
 
 
+class RateError(RuntimeError):
+    """A bank refused: its own reason, and what to change when it's known."""
+
+
+# ARAD's reason (its JSON "message", in English) → what to change.
+ARAD_FIXES = (
+    ("api key", "copy the key again from your ARAD account (cnb.cz/arad) into CZ_ARAD_API_KEY "
+                "in .env, then docker compose up -d"),
+    ("api_key", "copy the key again from your ARAD account (cnb.cz/arad) into CZ_ARAD_API_KEY "
+                "in .env, then docker compose up -d"),
+    ("indicator", "check CZ_ARAD_RATE_INDICATOR in .env: the indicator's id exactly as ARAD "
+                  "shows it"),
+)
+
+
+def _arad_reason(r) -> str:
+    """ARAD's own words for a refusal: it answers {"code", "message": {"cs",
+    "en"}}. "" when the answer isn't that."""
+    try:
+        msg = (r.json() or {}).get("message")
+    except Exception:
+        return ""
+    if isinstance(msg, dict):
+        msg = msg.get("en") or msg.get("cs") or ""
+    return " ".join(str(msg or "").split())[:200]
+
+
 def fetch_cz(get=None) -> dict | None:
     """ARAD's newest reading for CZ_ARAD_RATE_INDICATOR; None without a key
-    or an indicator."""
+    or an indicator. Raises RateError with ARAD's reason when it refuses."""
     key = (os.getenv("CZ_ARAD_API_KEY") or "").strip()
     indicator = (os.getenv("CZ_ARAD_RATE_INDICATOR") or "").strip()
     if not key or not indicator:
         return None
     import requests
     get = get or requests.get
+    # Only the arguments ARAD's REST documentation lists for /data (section
+    # 4.5.2): "lang", sent here before, is not one of them.
     r = get(ARAD_URL, timeout=TIMEOUT_S, params={
         "indicator_id_list": indicator, "months_before": 6, "decimal_separator": "point",
-        "lang": "en", "api_key": key})
-    r.raise_for_status()
+        "api_key": key})
+    if r.status_code != 200:
+        why = _arad_reason(r)
+        fix = next((f for k, f in ARAD_FIXES if k in why.lower()), "")
+        raise RateError(f"ARAD answered HTTP {r.status_code}" + (f": “{why}”" if why else "")
+                        + (f" — {fix}" if fix else ""))
     r.encoding = r.encoding or "cp1250"
     period, rate = parse_arad_csv(r.text)
     return {"rate": rate, "period": period, "source": f"ČNB ARAD {indicator}"}
@@ -157,11 +190,19 @@ def refresh(force: bool = False, get=None, now: datetime | None = None) -> list[
             when = None
         if not force and when and now - when < timedelta(days=REFRESH_DAYS):
             continue
+        errors = data.setdefault("errors", {})
         try:
             got = fetch(get=get)
         except Exception as e:
-            log.warning(f"Market rate ({market.upper()}) not read: {type(e).__name__}: {e}")
+            why = str(e) if isinstance(e, RateError) else f"{type(e).__name__}: {e}"
+            log.warning(f"Market rate ({market.upper()}) not read: {why}")
+            from modules.redact import redact
+            # Kept for the dashboard (describe), masked: a refusal's text
+            # can carry the request's address, key included.
+            errors[market] = {"error": redact(why)[:300], "at": now.isoformat()}
+            fetched = True
             continue
+        errors.pop(market, None)
         if got is None:
             continue
         got["fetched_at"] = now.isoformat()
@@ -220,11 +261,17 @@ def describe(market: str) -> str:
     """One line for the dashboard: the market's average and whether the
     model uses it."""
     entry = latest(market)
+    failed = (_load().get("errors") or {}).get(market) or {}
+    failed_text = (f"The last attempt failed: {failed['error']}"
+                   if isinstance(failed, dict) and failed.get("error") else "")
     if not entry:
+        if failed_text:
+            return f"No market rate read yet. {failed_text}"
         if market == "cz":
             return ("No Czech market rate: set CZ_ARAD_API_KEY and CZ_ARAD_RATE_INDICATOR "
                     "in .env (README “Market rates”).")
         return "The ECB rate hasn't been read yet; it is read before the next run."
     used = "in use" if not user_rate_set(market) else "yours is used instead"
     return (f"Market average for new housing loans: {entry['rate'] * 100:.2f} % "
-            f"({entry.get('period', '?')}, {entry.get('source', '')}) — {used}.")
+            f"({entry.get('period', '?')}, {entry.get('source', '')}) — {used}."
+            + (f" {failed_text}" if failed_text else ""))
