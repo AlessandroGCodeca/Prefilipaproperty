@@ -99,6 +99,62 @@ def test_czechia_needs_its_arad_key():
     assert "CZ_ARAD_API_KEY" in market_rates.describe("cz")
 
 
+def test_arad_gets_only_its_documented_arguments(monkeypatch):
+    from modules import market_rates
+    monkeypatch.setenv("CZ_ARAD_API_KEY", "a-test-key-123456")
+    monkeypatch.setenv("CZ_ARAD_RATE_INDICATOR", "MIRXX")
+    seen = []
+
+    def get(url, **kw):
+        seen.append(kw["params"])
+        return _Resp("indicator_id;snapshot_id;period;value\nMIRXX;;20260930;4.52\n")
+    got = market_rates.fetch_cz(get=get)
+    assert got["rate"] == pytest.approx(0.0452) and got["period"] == "2026-09"
+    assert set(seen[0]) == {"indicator_id_list", "months_before", "decimal_separator", "api_key"}
+
+
+class _Refusal(_Resp):
+    def __init__(self, message):
+        super().__init__("", 400)
+        self._message = message
+
+    def json(self):
+        return {"code": 400, "message": self._message}
+
+
+@pytest.mark.parametrize("message,fix", [
+    ({"cs": "Zadaný API klíč nebyl nalezen", "en": "API key not found"}, "CZ_ARAD_API_KEY"),
+    ({"en": "The value for parameter api_key is not registered."}, "CZ_ARAD_API_KEY"),
+    ({"en": "Unknown indicator MIRXX"}, "CZ_ARAD_RATE_INDICATOR"),
+])
+def test_an_arad_refusal_says_why_and_what_to_change(monkeypatch, caplog, message, fix):
+    import logging
+    from modules import market_rates
+    monkeypatch.setenv("CZ_ARAD_API_KEY", "a-test-key-123456")
+    monkeypatch.setenv("CZ_ARAD_RATE_INDICATOR", "MIRXX")
+
+    def get(url, **kw):
+        return _Resp(ECB_CSV) if "ecb" in url else _Refusal(message)
+    with caplog.at_level(logging.WARNING):
+        market_rates.refresh(get=get, force=True)
+    assert message["en"] in caplog.text and fix in caplog.text
+    text = market_rates.describe("cz")
+    assert "last attempt failed" in text and message["en"] in text and fix in text
+    assert "a-test-key-123456" not in text and "a-test-key-123456" not in caplog.text
+
+
+def test_a_later_success_clears_the_failure(monkeypatch):
+    from modules import market_rates
+    monkeypatch.setenv("CZ_ARAD_API_KEY", "a-test-key-123456")
+    monkeypatch.setenv("CZ_ARAD_RATE_INDICATOR", "MIRXX")
+    market_rates.refresh(get=lambda url, **kw: _Refusal({"en": "API key not found"}), force=True)
+    assert "failed" in market_rates.describe("cz")
+    ok = "indicator_id;snapshot_id;period;value\nMIRXX;;20260930;4.52\n"
+    market_rates.refresh(get=lambda url, **kw: _Resp(ECB_CSV if "ecb" in url else ok), force=True)
+    assert "failed" not in market_rates.describe("cz")
+    assert "4.52 %" in market_rates.describe("cz")
+
+
 def test_scores_on_an_older_rate_are_redone(full_db):
     import database
     from modules import market_rates

@@ -81,7 +81,8 @@ from database.scores import (
     requeue_scores_without_benchmark, requeue_scores_with_stale_class,
     requeue_scores_with_stale_property_tax, requeue_scores_from_older_model,
     upsert_cashflow, upsert_location, get_location_rows_missing_risk,
-    update_location_risk, get_unscored_cashflow, get_unscored_location,
+    update_location_risk, rescore_unknown_risk_locations, get_unscored_cashflow,
+    get_unscored_location,
     mark_location_tried,
 )
 from database.title_deeds import (
@@ -189,7 +190,7 @@ __all__ = [
     "requeue_scores_from_older_model",
     "upsert_cashflow",
     "upsert_location",
-    "get_location_rows_missing_risk",
+    "get_location_rows_missing_risk", "rescore_unknown_risk_locations",
     "update_location_risk",
     "get_unscored_cashflow",
     "get_unscored_location",

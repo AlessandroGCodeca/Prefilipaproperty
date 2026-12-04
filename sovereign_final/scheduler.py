@@ -417,7 +417,7 @@ def _market_steps(market: str, scraped: set) -> list[tuple[str, object]]:
     # data existed (bounded per run).
     def risk():
         from modules.location_iq import run_risk_backfill
-        return None, f"{run_risk_backfill(limit=100, market=market)} listings"
+        return None, f"{run_risk_backfill(limit=200, market=market)} listings"
 
     # Last, so it sees today's prices and LV verdicts.
     def merge():

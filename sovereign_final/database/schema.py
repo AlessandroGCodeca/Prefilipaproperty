@@ -538,6 +538,9 @@ _LOCATION_NEW_COLUMNS = {
     "flood_detail":        "TEXT",
     "geo_precision":       "TEXT",
     "risk_checked_at":     "TEXT",
+    # When the risk answers were last asked for, answered or not: a point
+    # OpenStreetMap didn't answer is asked again later, after the others.
+    "risk_tried_at":       "TEXT",
 }
 
 

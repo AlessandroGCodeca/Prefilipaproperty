@@ -21,7 +21,17 @@ class NoPicture(Exception):
 
 
 # Google's reason → what to do. The first match wins; checked in lower case.
+# A refusal no setting of the key can lift (STANDING) is kept for
+# STANDING_REFUSAL_S, so the picture isn't asked for, and the refusal
+# logged, on every look.
+STANDING = ("not available for your account and region",)
+STANDING_REFUSAL_S = 24 * 3600
+_standing: tuple[float, str] | None = None        # (until, why)
 _FIXES = (
+    ("not available for your account and region",
+     "Google doesn't serve satellite pictures to this key's account in its region, and no "
+     "setting of the key changes that; 📡 OPEN SATELLITE shows the place in Google Maps "
+     "instead. Not asked again for a day"),
     ("referer", "the key is limited to websites, but this request comes from the dashboard's "
                 "server: in Google Cloud → Credentials → the key, set Application restrictions "
                 "to None (keep the API restrictions)"),
@@ -60,10 +70,14 @@ def satellite_image(lat: float, lng: float) -> bytes:
     Raises NoPicture when Google refuses or can't be reached. A raise isn't
     cached, so once the key is fixed in Google Cloud the next look shows the
     picture (a cached "no picture" used to stay for a week)."""
+    import time
     import requests
+    global _standing
     key = os.getenv("GOOGLE_PLACES_API_KEY", "")
     if not key:
         raise NoPicture("no GOOGLE_PLACES_API_KEY in .env")
+    if _standing and time.time() < _standing[0]:
+        raise NoPicture(_standing[1])
     try:
         r = requests.get(STATIC_MAP_URL, params={
             "center": f"{lat},{lng}", "zoom": 17, "size": "640x400", "maptype": "satellite",
@@ -78,6 +92,8 @@ def satellite_image(lat: float, lng: float) -> bytes:
         text = r.text if ctype.startswith("text/") else ""
         why = why_no_picture(r.status_code, text)
         log.warning(f"Satellite image: {why}")
+        if any(s in text.lower() for s in STANDING):
+            _standing = (time.time() + STANDING_REFUSAL_S, why)
         raise NoPicture(why)
     return r.content
 

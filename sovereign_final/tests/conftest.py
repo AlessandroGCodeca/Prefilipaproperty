@@ -38,6 +38,16 @@ def _no_cached_district_prices():
 
 
 @pytest.fixture(autouse=True)
+def _overpass_not_paused():
+    """modules.risk_data pauses Overpass after points in a row without an
+    answer: a pause left by one test would answer None for the next."""
+    from modules import risk_data
+    risk_data.reset_osm_pause()
+    yield
+    risk_data.reset_osm_pause()
+
+
+@pytest.fixture(autouse=True)
 def _no_real_database(monkeypatch, tmp_path):
     """No test opens the real data/sovereign.db. A test that reaches
     database.get_conn() without a database of its own (engine.property_tax_sk

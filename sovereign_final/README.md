@@ -571,9 +571,24 @@ no keys needed:
 | Flood | SVP flood hazard maps — inside the mapped Q100 extent (`FLOOD_IDENTIFY_URL`) |
 
 A flag nobody could determine (service down, or an address that only geocodes
-to a district centroid) is stored as unknown and costs nothing. Without a
-Google key, Location IQ now geocodes with Nominatim and counts transit and
+to a district centroid) is stored as unknown and earns **half** its points in
+the location score (all of them when known clear, none when present). Without
+a Google key, Location IQ geocodes with Nominatim and counts transit and
 amenities from OpenStreetMap instead of skipping.
+
+The public Overpass servers are often busy. A busy answer (429, 502, 503, 504,
+a dropped connection) is tried again after 3, 10 and 30 s, alternating between
+the servers in `OVERPASS_URL` (comma-separated; overpass-api.de and Kumi
+Systems' instance by default); a server that refuses (406) is skipped. After
+three points in a row with no answer, Overpass is left alone for 15 minutes.
+A point it didn't answer is not marked as checked: the risk backfill step
+asks it again on the next run (up to 200 a run), least recently asked first.
+When most points of a step got no answer, the step is reported as failed
+instead of "✅". To see what each server answers from this machine:
+
+```
+docker compose exec scheduler python -m modules.risk_data probe
+```
 
 ---
 

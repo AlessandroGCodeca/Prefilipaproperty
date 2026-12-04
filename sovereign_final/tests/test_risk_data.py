@@ -157,8 +157,10 @@ class TestRiskBackfill:
         row = dict(c.execute("SELECT * FROM location_scores WHERE listing_id='a'").fetchone())
         c.close()
         assert (row["construction_risk"], row["noise_flag"], row["flood_zone"]) == (1, None, 0)
-        assert row["geo_precision"] == "address" and row["risk_checked_at"]
-        assert db.get_location_rows_missing_risk() == []
+        assert row["geo_precision"] == "address" and row["risk_tried_at"]
+        # Noise unanswered: not checked yet, so the next run asks again.
+        assert row["risk_checked_at"] is None
+        assert [r["listing_id"] for r in db.get_location_rows_missing_risk()] == ["a"]
 
     @staticmethod
     def _old_row(full_db, lv_status="PASS", pin=None, score=80, tier="PRIME"):
@@ -239,8 +241,11 @@ class TestRiskBackfill:
         assert row == {"location_score": 70, "location_tier": "POOR",
                        "walkability_score": 70, "noise_flag": 1}
 
-    def test_unknown_flags_keep_the_points(self, full_db, monkeypatch):
-        # Unknown (None) is not a finding, as in run_location_scoring.
+    def test_unknown_flags_earn_half_the_points(self, full_db, monkeypatch):
+        # Unknown (None) is neither a finding nor a clear: transit 300 m (+30),
+        # 5 amenities (+20), construction and noise unknown (+10 each) → 70.
+        # It used to keep all 40 points, so an unchecked flat outscored a
+        # checked one with a real road beside it.
         import modules.location_iq as liq
         self._old_row(full_db, score=90, tier="PRIME")
         monkeypatch.setattr(liq, "geocode_precise", lambda a: (48.1501, 17.1301, "address"))
@@ -250,7 +255,7 @@ class TestRiskBackfill:
         c = full_db()
         row = dict(c.execute("SELECT location_score, location_tier FROM location_scores").fetchone())
         c.close()
-        assert row == {"location_score": 90, "location_tier": "PRIME"}
+        assert row == {"location_score": 70, "location_tier": "SOLID"}
 
 
 class _Resp:
@@ -263,6 +268,7 @@ class _Resp:
 
 class TestServiceGuards:
     def test_overpass_timeout_is_no_answer(self, monkeypatch):
+        monkeypatch.setattr(rd.time, "sleep", lambda s: None)
         monkeypatch.setattr(rd.requests, "post", lambda *a, **k: _Resp(
             {"elements": [], "remark": "runtime error: Query timed out in \"query\""}))
         assert rd.fetch_osm(LAT, LNG) is None
@@ -288,3 +294,212 @@ class TestServiceGuards:
                             (False, "flood layer 3 is esriGeometryPolyline"))
         flood, detail = rd.check_flood(LAT, LNG)
         assert flood is None and "Polyline" in detail
+
+
+# ── Overpass at capacity (the local install's report of 4 Dec) ──────────────
+A, B = "https://a.example/api/interpreter", "https://b.example/api/interpreter"
+
+
+class _Busy:
+    """requests.post stand-in: answers from `script` in turn, recording the
+    servers asked; an exception class in the script is raised."""
+
+    def __init__(self, script):
+        self.script, self.asked = list(script), []
+
+    def __call__(self, url, **kw):
+        self.asked.append(url)
+        got = self.script.pop(0)
+        if isinstance(got, type) and issubclass(got, Exception):
+            raise got("handshake")
+        return got
+
+
+@pytest.fixture
+def two_servers(monkeypatch):
+    slept = []
+    monkeypatch.setattr(rd, "OVERPASS_URL", f"{A}, {B}")
+    monkeypatch.setattr(rd.time, "sleep", slept.append)
+    return slept
+
+
+class TestOverpassRetries:
+    def test_a_busy_server_is_tried_again_on_the_other_with_a_growing_pause(
+            self, monkeypatch, two_servers):
+        post = _Busy([_Resp({}, 502), rd.requests.exceptions.SSLError, _Resp({}, 504),
+                      _Resp({"elements": [_node({"highway": "bus_stop"})]})])
+        monkeypatch.setattr(rd.requests, "post", post)
+        assert len(rd.fetch_osm(LAT, LNG)) == 1
+        assert post.asked == [A, B, A, B]
+        assert two_servers == [3, 10, 30]
+
+    def test_a_refusal_goes_straight_to_the_next_server(self, monkeypatch, two_servers):
+        post = _Busy([_Resp({}, 406), _Resp({"elements": []})])
+        monkeypatch.setattr(rd.requests, "post", post)
+        assert rd.fetch_osm(LAT, LNG) == []
+        assert post.asked == [A, B] and two_servers == []
+
+    def test_no_answer_anywhere_is_none_and_a_run_pauses_after_three(self, monkeypatch,
+                                                                     two_servers):
+        post = _Busy([rd.requests.exceptions.ConnectionError] * 12)
+        monkeypatch.setattr(rd.requests, "post", post)
+        for _ in range(rd.OSM_PAUSE_AFTER):
+            assert rd.fetch_osm(LAT, LNG) is None
+        asked = len(post.asked)
+        assert asked == 4 * rd.OSM_PAUSE_AFTER
+        assert rd.fetch_osm(LAT, LNG) is None               # paused: nothing asked
+        assert len(post.asked) == asked
+        rd.reset_osm_pause()
+        post.script = [_Resp({"elements": []})]
+        assert rd.fetch_osm(LAT, LNG) == []
+
+    def test_one_answer_resets_the_count(self, monkeypatch, two_servers):
+        post = _Busy([rd.requests.exceptions.SSLError] * 8 + [_Resp({"elements": []})]
+                     + [rd.requests.exceptions.SSLError] * 4)
+        monkeypatch.setattr(rd.requests, "post", post)
+        assert rd.fetch_osm(LAT, LNG) is None and rd.fetch_osm(LAT, LNG) is None
+        assert rd.fetch_osm(LAT, LNG) == []
+        assert rd.fetch_osm(LAT, LNG) is None
+        assert rd._osm_paused_until == 0.0
+
+    def test_the_probe_says_what_each_server_answered(self, monkeypatch, two_servers):
+        post = _Busy([_Resp({}, 406), _Resp({"elements": []})])
+        monkeypatch.setattr(rd.requests, "post", post)
+        assert rd.probe_overpass() == [f"{A}: refused (HTTP 406)", f"{B}: OK"]
+
+    def test_the_default_has_a_second_server(self):
+        import config
+        assert len([u for u in config.OVERPASS_URL.split(",") if u.strip()]) >= 2
+
+
+def _unanswered(la, ln, p, market="sk"):
+    return {"osm_ok": False, "nearest_transit_m": None, "grocery_count": None,
+            "pharmacy_count": None, "school_count": None,
+            "construction": None, "construction_detail": "OSM unreachable",
+            "noise": None, "noise_detail": "OSM unreachable",
+            "flood": False, "flood_detail": "outside"}
+
+
+class TestUnansweredPointsAreAskedAgain:
+    def _listings(self, monkeypatch, n=3):
+        import modules.location_iq as liq
+        monkeypatch.setattr(liq, "GOOGLE_API_KEY", "")
+        monkeypatch.setattr(liq, "SCRAPE_DELAY_SEC", 0)
+        monkeypatch.setattr(liq.time, "sleep", lambda s: None)
+        monkeypatch.setattr(liq, "get_unscored_location", lambda: [
+            {"id": f"l{i}", "address_raw": f"Miletičova {i}, Bratislava", "energy_class": "B",
+             "district": "Ružinov, Bratislava", "lat": 48.15, "lng": 17.13,
+             "coords_source": "listing"} for i in range(n)])
+        stored = []
+        monkeypatch.setattr(liq, "upsert_location", stored.append)
+        return liq, stored
+
+    def test_the_step_fails_loudly_and_marks_nothing_checked(self, monkeypatch):
+        liq, stored = self._listings(monkeypatch)
+        monkeypatch.setattr(liq.risk_data, "assess", _unanswered)
+        with pytest.raises(liq.OsmUnreachable, match="didn't answer for 3 of 3"):
+            liq.run_location_scoring()
+        assert len(stored) == 3                             # written all the same
+        assert all(r["risk_checked_at"] is None and r["risk_tried_at"] for r in stored)
+        # Unknown noise and construction earn half: 10 + 10, no transit or shops known.
+        assert {r["location_score"] for r in stored} == {20}
+
+    def test_a_few_misses_dont_fail_the_step(self, monkeypatch):
+        liq, stored = self._listings(monkeypatch, n=3)
+        def answered(la, ln, p, market="sk"):
+            return {**_unanswered(la, ln, p), "osm_ok": True, "nearest_transit_m": 200.0,
+                    "grocery_count": 3, "pharmacy_count": 1, "school_count": 0,
+                    "construction": False, "noise": False}
+        answers = iter([_unanswered, answered, answered])
+        monkeypatch.setattr(liq.risk_data, "assess",
+                            lambda la, ln, p, **k: next(answers)(la, ln, p))
+        assert liq.run_location_scoring() == 3
+        assert [r["risk_checked_at"] is None for r in stored] == [True, False, False]
+
+    def test_a_vague_point_is_final_even_without_answers(self):
+        import modules.location_iq as liq
+        assert liq._risks_final({"construction": None, "noise": None}, "area")
+        assert not liq._risks_final({"construction": None, "noise": False}, "street")
+
+    def test_rows_stamped_unreachable_by_the_old_version_are_asked_again_on_their_point(
+            self, full_db, monkeypatch):
+        import database as db
+        import modules.location_iq as liq
+        from tests.conftest import make_listing
+        db.upsert_listing(make_listing("a", address_raw="Miletičova 1, Bratislava"))
+        c = full_db()
+        c.execute("UPDATE listings SET lv_status='PASS'")
+        c.execute("INSERT INTO location_scores (listing_id, lat, lng, nearest_transit_m, "
+                  "amenity_count, construction_risk, noise_flag, construction_detail, "
+                  "noise_detail, geo_precision, risk_checked_at, location_score, "
+                  "location_tier) VALUES ('a', 48.151, 17.131, 300, 5, NULL, NULL, "
+                  "'OSM unreachable', 'OSM unreachable', 'address', '2026-12-03', 90, 'PRIME')")
+        c.commit()
+        c.close()
+        assert [r["listing_id"] for r in db.get_location_rows_missing_risk()] == ["a"]
+        monkeypatch.setattr(liq, "geocode_precise",
+                            lambda *a, **k: pytest.fail("geocoded again (maybe paid)"))
+        seen = []
+
+        def assess(la, ln, p):
+            seen.append((la, ln, p))
+            return TestRiskBackfill._risk(noise=True)(la, ln, p)
+        monkeypatch.setattr(liq.risk_data, "assess", assess)
+        monkeypatch.setattr(liq.time, "sleep", lambda s: None)
+        assert liq.run_risk_backfill() == 1
+        assert seen == [(48.151, 17.131, "address")]
+        c = full_db()
+        row = dict(c.execute("SELECT * FROM location_scores").fetchone())
+        c.close()
+        assert (row["construction_risk"], row["noise_flag"]) == (0, 1)
+        assert row["risk_checked_at"] != "2026-12-03" and row["risk_checked_at"]
+        assert (row["location_score"], row["location_tier"]) == (70, "POOR")
+        assert db.get_location_rows_missing_risk() == []
+
+    def test_the_least_recently_asked_go_first(self, full_db):
+        import database as db
+        from tests.conftest import make_listing
+        for lid in ("a", "b", "c"):
+            db.upsert_listing(make_listing(lid, address_raw=f"{lid} 1, Bratislava"))
+        c = full_db()
+        c.execute("UPDATE listings SET lv_status='PASS'")
+        for lid, tried in (("a", "2026-12-03"), ("b", None), ("c", "2026-12-01")):
+            c.execute("INSERT INTO location_scores (listing_id, lat, lng, risk_tried_at) "
+                      "VALUES (?, 48.15, 17.13, ?)", (lid, tried))
+        c.commit()
+        c.close()
+        assert [r["listing_id"] for r in db.get_location_rows_missing_risk()] == ["b", "c", "a"]
+
+    def test_stored_scores_with_unknown_flags_are_redone(self, full_db):
+        import database as db
+        import modules.location_iq as liq
+        from tests.conftest import make_listing
+        for lid in ("unknown", "known"):
+            db.upsert_listing(make_listing(lid, address_raw="x"))
+        c = full_db()
+        c.execute("INSERT INTO location_scores (listing_id, nearest_transit_m, amenity_count, "
+                  "construction_risk, noise_flag, location_score, location_tier) VALUES "
+                  "('unknown', 300, 5, NULL, NULL, 90, 'PRIME'), "
+                  "('known', 300, 5, 0, 0, 90, 'PRIME')")
+        c.commit()
+        c.close()
+        assert db.rescore_unknown_risk_locations(liq.compute_score) == 1
+        assert db.rescore_unknown_risk_locations(liq.compute_score) == 0       # done once
+        c = full_db()
+        rows = {r[0]: (r[1], r[2]) for r in c.execute(
+            "SELECT listing_id, location_score, location_tier FROM location_scores")}
+        c.close()
+        assert rows == {"unknown": (70, "SOLID"), "known": (90, "PRIME")}
+
+
+def test_the_scheduler_reports_the_step_as_failed(monkeypatch):
+    import scheduler
+    import modules.location_iq as liq
+
+    def down(**kw):
+        raise liq.OsmUnreachable("3 scored, but OpenStreetMap (Overpass) didn't answer")
+    monkeypatch.setattr(liq, "run_location_scoring", down)
+    steps = []
+    scheduler._step(steps, 1, "Location IQ",
+                    lambda: (None, f"{liq.run_location_scoring(limit=200)} scored"))
+    assert steps[0]["ok"] is False and "didn't answer" in steps[0]["detail"]

@@ -201,35 +201,105 @@ def overpass_query(lat: float, lng: float) -> str:
 out tags center qt;"""
 
 
-def fetch_osm(lat: float, lng: float) -> list[dict] | None:
-    """Overpass elements around the point, or None when Overpass can't be
-    reached (one retry on a rate-limit / timeout answer)."""
-    q = overpass_query(lat, lng)
-    for attempt in range(2):
+# The public Overpass servers are often at capacity: they answer 429, 502,
+# 503 or 504 ("retry using exponential backoff"), or drop the connection
+# mid-handshake (SSLError). Such an answer is tried again after a pause that
+# grows (OSM_BACKOFF_S), on the next server of OVERPASS_URL in turn; a server
+# that refuses outright (406, 403, 400) is not asked again for that point.
+OSM_RETRY_STATUS = (429, 502, 503, 504)
+OSM_BACKOFF_S = (3, 10, 30)
+# After OSM_PAUSE_AFTER points in a row with no answer from any server, the
+# servers are left alone for OSM_PAUSE_S: a run doesn't spend an hour
+# waiting on an outage. The points asked meanwhile get no answer, are not
+# marked as checked, and are tried again by the next run.
+OSM_PAUSE_AFTER = 3
+OSM_PAUSE_S = 15 * 60
+_osm_fails_in_row = 0
+_osm_paused_until = 0.0
+
+
+def overpass_urls() -> list[str]:
+    return [u.strip() for u in (OVERPASS_URL or "").split(",") if u.strip()]
+
+
+def reset_osm_pause() -> None:
+    """Forget the failures in a row (tests; each run of a step may too)."""
+    global _osm_fails_in_row, _osm_paused_until
+    _osm_fails_in_row, _osm_paused_until = 0, 0.0
+
+
+def _one_post(url: str, q: str) -> tuple[str, list[dict] | None, str]:
+    """("ok", elements, "") | ("retry", None, why) | ("refused", None, why)."""
+    try:
+        r = requests.post(url, data={"data": q}, timeout=(15, 60),
+                          headers={"User-Agent": USER_AGENT})
+    except (requests.exceptions.SSLError, requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout) as e:
+        return "retry", None, type(e).__name__
+    except Exception as e:
+        return "refused", None, type(e).__name__
+    if r.status_code == 200:
         try:
-            r = requests.post(OVERPASS_URL, data={"data": q}, timeout=60,
-                              headers={"User-Agent": USER_AGENT})
-        except Exception as e:
-            log.warning(f"    Overpass error: {type(e).__name__}")
-            return None
-        if r.status_code == 200:
-            try:
-                payload = r.json()
-            except ValueError:
-                return None
-            # A query that hit its timeout or memory cap still answers 200,
-            # with partial (often empty) elements and a "remark". Empty would
-            # read as "nothing nearby", so it counts as no answer.
-            if "error" in str(payload.get("remark", "")).lower():
-                log.warning("    Overpass: query did not complete")
-                return None
-            return payload.get("elements", [])
-        if r.status_code in (429, 504) and attempt == 0:
-            time.sleep(10)
-            continue
-        log.warning(f"    Overpass HTTP {r.status_code}")
+            payload = r.json()
+        except ValueError:
+            return "retry", None, "not JSON"
+        # A query that hit its timeout or memory cap still answers 200,
+        # with partial (often empty) elements and a "remark". Empty would
+        # read as "nothing nearby", so it counts as no answer.
+        if "error" in str(payload.get("remark", "")).lower():
+            return "retry", None, "query did not complete"
+        return "ok", payload.get("elements", []), ""
+    if r.status_code in OSM_RETRY_STATUS:
+        return "retry", None, f"HTTP {r.status_code}"
+    return "refused", None, f"HTTP {r.status_code}"
+
+
+def fetch_osm(lat: float, lng: float) -> list[dict] | None:
+    """Overpass elements around the point, or None when no server answered
+    (after the retries above, or at once during a pause)."""
+    global _osm_fails_in_row, _osm_paused_until
+    now = time.monotonic()
+    if now < _osm_paused_until:
         return None
+    q = overpass_query(lat, lng)
+    servers = overpass_urls()
+    refused: set[str] = set()
+    whys = []
+    for attempt in range(len(OSM_BACKOFF_S) + 1):
+        live = [u for u in servers if u not in refused]
+        if not live:
+            break
+        url = live[attempt % len(live)]
+        outcome, elements, why = _one_post(url, q)
+        if outcome == "ok":
+            _osm_fails_in_row = 0
+            return elements
+        host = url.split("/")[2] if "//" in url else url
+        whys.append(f"{host}: {why}")
+        if outcome == "refused":
+            refused.add(url)
+            continue
+        if attempt < len(OSM_BACKOFF_S):
+            time.sleep(OSM_BACKOFF_S[attempt])
+    _osm_fails_in_row += 1
+    log.warning("    Overpass: no answer (" + "; ".join(whys[-4:]) + ")")
+    if _osm_fails_in_row >= OSM_PAUSE_AFTER:
+        _osm_paused_until = time.monotonic() + OSM_PAUSE_S
+        log.warning(f"    Overpass: {_osm_fails_in_row} points in a row without an answer — "
+                    f"pausing it for {OSM_PAUSE_S // 60} min; those points are tried again "
+                    "on the next run")
     return None
+
+
+def probe_overpass() -> list[str]:
+    """One tiny query to each server: a line each, for a check from a
+    terminal (python -m modules.risk_data probe)."""
+    q = '[out:json][timeout:10];node(around:50,48.1486,17.1077)["highway"="bus_stop"];out ids;'
+    out = []
+    for url in overpass_urls():
+        outcome, elements, why = _one_post(url, q)
+        out.append(f"{url}: " + ("OK" if outcome == "ok" else f"{outcome} ({why})"))
+    return out
 
 
 def _coords(el: dict) -> tuple[float, float] | None:
@@ -437,3 +507,10 @@ def assess(lat: float, lng: float, precision: str = "address",
         out.update(risk_data_cz.refine_noise(lat, lng, out))
     out.update(flood=flood, flood_detail=flood_detail)
     return out
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["probe"]:
+        print("\n".join(probe_overpass()))
+    else:
+        print("usage: python -m modules.risk_data probe")
