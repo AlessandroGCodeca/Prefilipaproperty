@@ -105,6 +105,11 @@ def privacy_md() -> str:
 - *Company register data* (ARES, Register účtovných závierok) about a selling company.
 - *Your own entries*: notes, deal stages, uploaded documents, your financing figures. Legal basis:
   providing the service you use (Art. 6(1)(b)).
+- *Accounts*, when several people log in: your username, a scrypt hash of your password (never
+  the password itself), your role and when you last logged in; and your name next to the deal
+  changes you make (stages, notes, viewings, documents, stars), which the others see. Your own
+  filters, saved searches and look are kept under your name and deleted with your account.
+  Legal basis: providing the service you use (Art. 6(1)(b)).
 - *Technical data*: the login, error logs on the server. No analytics and no advertising.
 
 **Who else receives data (processors).**

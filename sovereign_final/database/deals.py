@@ -21,9 +21,11 @@ def set_deal_stage(listing_id: str, stage: str, note: str = "") -> None:
     stage = (stage or "").upper()
     if stage not in DEAL_STAGES:
         raise ValueError(f"unknown deal stage {stage!r}")
+    from database.personal import actor, ensure_by_user
     now = datetime.now(timezone.utc).isoformat()
     conn = _db.get_conn()
     try:
+        ensure_by_user(conn, "deal_stage_history")
         conn.execute("""
             INSERT INTO deal_stages (listing_id, stage, note, updated_at)
             VALUES (?,?,?,?)
@@ -31,9 +33,9 @@ def set_deal_stage(listing_id: str, stage: str, note: str = "") -> None:
                 stage=excluded.stage, note=excluded.note, updated_at=excluded.updated_at
         """, (listing_id, stage, note or None, now))
         conn.execute("""
-            INSERT INTO deal_stage_history (listing_id, stage, note, changed_at)
-            VALUES (?,?,?,?)
-        """, (listing_id, stage, note or None, now))
+            INSERT INTO deal_stage_history (listing_id, stage, note, changed_at, by_user)
+            VALUES (?,?,?,?,?)
+        """, (listing_id, stage, note or None, now, actor()))
         conn.commit()
     finally:
         conn.close()
@@ -51,10 +53,14 @@ def get_deal_stages() -> dict:
 
 
 def get_deal_stage_history(listing_id: str) -> list[dict]:
+    """The deal's moves, newest first, each with who made it (by_user: ""
+    before accounts)."""
+    from database.personal import ensure_by_user
     conn = _db.get_conn()
     try:
+        ensure_by_user(conn, "deal_stage_history")
         rows = conn.execute("""
-            SELECT stage, note, changed_at FROM deal_stage_history
+            SELECT stage, note, changed_at, by_user FROM deal_stage_history
             WHERE listing_id=? ORDER BY changed_at DESC, id DESC
         """, (listing_id,)).fetchall()
     finally:
@@ -89,22 +95,27 @@ def get_tracked_listings() -> list[dict]:
 # ── Vibe notes (annotations) ─────────────────────────────────────────────────
 def add_annotation(listing_id: str, note: str, vibe_score: int | None) -> None:
     import uuid
+    from database.personal import actor, ensure_by_user
     conn = _db.get_conn()
     try:
+        ensure_by_user(conn, "annotations")
         conn.execute(
-            "INSERT INTO annotations (id, listing_id, note, vibe_score, created_at) "
-            "VALUES (?,?,?,?,?)",
+            "INSERT INTO annotations (id, listing_id, note, vibe_score, created_at, by_user) "
+            "VALUES (?,?,?,?,?,?)",
             (str(uuid.uuid4()), listing_id, note or "", vibe_score,
-             datetime.now(timezone.utc).isoformat()))
+             datetime.now(timezone.utc).isoformat(), actor()))
         conn.commit()
     finally:
         conn.close()
 
 
 def get_annotations(listing_id: str | None = None) -> list[dict]:
-    """Saved vibe checks, newest first — for one listing or all of them."""
+    """Saved vibe checks, newest first — for one listing or all of them,
+    each with who wrote it (by_user: "" before accounts)."""
+    from database.personal import ensure_by_user
     conn = _db.get_conn()
     try:
+        ensure_by_user(conn, "annotations")
         if listing_id:
             rows = conn.execute(
                 "SELECT * FROM annotations WHERE listing_id=? "

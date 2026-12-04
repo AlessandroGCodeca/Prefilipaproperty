@@ -72,7 +72,9 @@ def render(listing: dict, disabled: bool = False) -> None:
         with d1:
             st.markdown(f'<div class="brow"><span class="l">{esc(f["kind"])} · {esc(f["name"])}'
                         f'</span><span class="v">{f["size"] / 1024:,.0f} kB · '
-                        f'{_local_stamp(f["uploaded_at"])[0]}</span></div>', unsafe_allow_html=True)
+                        f'{_local_stamp(f["uploaded_at"])[0]}'
+                        f'{" · " + esc(f["by_user"]) if f.get("by_user") else ""}</span></div>',
+                        unsafe_allow_html=True)
         with d2:
             st.download_button("⬇️", data=lambda fid=f["id"]: get_deal_file(fid)["data"],
                                file_name=f["name"], mime=f.get("mime") or "application/octet-stream",

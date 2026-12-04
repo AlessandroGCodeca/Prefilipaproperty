@@ -105,8 +105,13 @@ def render_erase(l, disabled: bool = False) -> None:
                    "The LV verdict stays. Backups keep the old data until they are pruned "
                    f"({retention_text()}). An owner who asks you to erase their data: do "
                    "this, then reply within a month, and say how long the backups keep it.")
-        sure = st.checkbox("I want to erase it", key=f"erase_ok_{lid}", disabled=disabled)
-        if st.button("ERASE", key=f"erase_{lid}", disabled=disabled or not sure):
+        from dashboard import access
+        if access.member():
+            st.caption("Only the admin can erase it: ask them.")
+        sure = st.checkbox("I want to erase it", key=f"erase_ok_{lid}",
+                           disabled=disabled or access.member())
+        if st.button("ERASE", key=f"erase_{lid}", disabled=disabled or not sure or access.member()) \
+                and not access.refuse():
             from database import erase_owner_data
             got = erase_owner_data(lid)
             st.success(f"Erased: {sum(got.values())} record(s).")

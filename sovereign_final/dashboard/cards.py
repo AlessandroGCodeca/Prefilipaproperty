@@ -7,6 +7,7 @@ import streamlit as st
 
 import markets
 from database import DEAL_STAGES
+from dashboard import access
 
 from dashboard.listing_cache import clear_listing_cache
 from modules.redact import redact
@@ -43,7 +44,11 @@ def _lv_photo(lid: str, cz_mkt: bool, disabled: bool, words: bool | None = None)
             key=f"lvph_{lid}", disabled=disabled,
             help="Claude copies the deed; nothing is stored until you press RE-VERIFY LV. "
                  "An iPhone photo: share it as JPEG (Settings → Camera → Most Compatible).")
-        if up is not None and st.button("READ IT", icon=":material/menu_book:", key=f"lvphb_{lid}", disabled=disabled):
+        if up is not None and st.button("READ IT", icon=":material/menu_book:", key=f"lvphb_{lid}",
+                                        disabled=disabled or access.member(),
+                                        help=access.help_for(None)):
+            if access.refuse():
+                return
             with st.spinner("Claude is reading the deed…"):
                 got = doc_reader.read_title_deed(up.getvalue())
             if not got:
@@ -563,7 +568,8 @@ def render_card(l, v):
             st.link_button(T("CHECK LV"), _lv_link(l), width="stretch")
         with a4:
             verify = st.button(T("RE-VERIFY LV"), key=f"rv_{lid}", width="stretch",
-                               disabled=using_demo)
+                               disabled=using_demo or access.member(),
+                               help=access.help_for(None))
         with a5:
             render_memo_button(l, key=f"memo_{lid}")
         with a6:
@@ -610,7 +616,7 @@ def render_card(l, v):
                       "The text of this flat's title deed (from CzechPOINT or the ČÚZK "
                       "remote access). The cadastre's free services don't give a program "
                       "the deed's content; RE-VERIFY LV reads it (parts C and D)."))
-        if verify:
+        if verify and not access.refuse():
             try:
                 from modules.debt_bot import reverify
                 if cz_mkt and (lv_doc or "").strip() != _LV_DOCS.get(lid, "").strip():

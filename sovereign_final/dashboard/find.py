@@ -115,6 +115,10 @@ def read_now(url: str) -> str:
 
 
 def _read_clicked(url: str) -> None:
+    from dashboard import access
+    if access.member():          # reads through ScraperAPI, scores with Claude
+        st.session_state["find_said"] = access.ADMIN_ONLY
+        return
     st.session_state["find_said"] = read_now(url)
 
 
@@ -140,8 +144,9 @@ def render(v) -> None:
         if is_link(q) and reader_for(q):
             name = reader_for(q)[0]
             st.info(f"No flat tracked from that link yet. It can be read from {name} now.")
+            from dashboard import access
             st.button("READ IT NOW", key="find_read", on_click=_read_clicked, args=(q.strip(),),
-                      disabled=v.using_demo)
+                      disabled=v.using_demo or access.member(), help=access.help_for(None))
         elif is_link(q):
             st.info("No flat tracked from that link yet. Its portal is read every morning; "
                     "the flat appears then if it is among the pages the run reads.")

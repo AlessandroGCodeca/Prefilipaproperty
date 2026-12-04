@@ -521,7 +521,8 @@ def test_the_map_draws_the_districts_under_the_pins(db):
 # ── UX4: the viewing mode ─────────────────────────────────────────────────────
 def test_what_you_saw_is_kept_and_checked(full_db):
     from database.viewing import get_viewing, set_viewing
-    assert get_viewing("x") == {"condition": None, "problems": {}, "updated_at": None}
+    assert get_viewing("x") == {"condition": None, "problems": {}, "updated_at": None,
+                                "by_user": ""}
     set_viewing("x", "original", {"damp": "corner of the bedroom " * 30, "noise": ""})
     got = get_viewing("x")
     assert got["condition"] == "original" and set(got["problems"]) == {"damp", "noise"}

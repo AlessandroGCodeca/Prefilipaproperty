@@ -1,7 +1,8 @@
 """
 dashboard/prefs.py — how the page looks to you: the language of the cards
-(D7) and the theme (D14). Kept in the database (app_state, keys 'pref_…'),
-so a choice holds after a reload and on your phone too.
+(D7) and the theme (D14). Kept in the database (app_state, keys 'pref_…',
+one set per account: database/personal.py), so a choice holds after a reload
+and on your phone too.
 
 Each setting is read once per browser session into st.session_state under
 its own name, which is also the key of its widget in the sidebar; the
@@ -24,10 +25,12 @@ CHOICES = {
 
 def _read(name: str) -> str | None:
     import database
+    from database.personal import APP_STATE, key
     conn = database.get_conn()
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
-        row = conn.execute("SELECT value FROM app_state WHERE key = ?", (f"pref_{name}",)).fetchone()
+        conn.execute(APP_STATE)
+        row = conn.execute("SELECT value FROM app_state WHERE key = ?",
+                           (key(f"pref_{name}"),)).fetchone()
         return row[0] if row else None
     finally:
         conn.close()
@@ -72,11 +75,12 @@ def save(name: str) -> None:
     if val not in CHOICES[name]:
         return
     import database
+    from database.personal import APP_STATE, key
     conn = database.get_conn()
     try:
-        conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(APP_STATE)
         conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)",
-                     (f"pref_{name}", val))
+                     (key(f"pref_{name}"), val))
         conn.commit()
     finally:
         conn.close()

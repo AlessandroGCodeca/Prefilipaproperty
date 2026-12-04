@@ -69,6 +69,8 @@ def _ensure_tables(conn) -> None:
             uploaded_at TEXT NOT NULL
         )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_deal_files_listing ON deal_files(listing_id)")
+    from database.personal import ensure_by_user
+    ensure_by_user(conn, "deal_files")          # who added it
 
 
 def get_checklist(listing_id: str) -> dict[str, dict]:
@@ -109,15 +111,16 @@ def add_deal_file(listing_id: str, kind: str, name: str, data: bytes,
         raise ValueError("the file is empty")
     if len(data) > MAX_FILE_MB * 1024 * 1024:
         raise ValueError(f"the file is over {MAX_FILE_MB} MB")
+    from database.personal import actor
     file_id = str(uuid.uuid4())
     conn = _db.get_conn()
     try:
         _ensure_tables(conn)
         conn.execute("INSERT INTO deal_files (id, listing_id, kind, name, mime, size, data, "
-                     "uploaded_at) VALUES (?,?,?,?,?,?,?,?)",
+                     "uploaded_at, by_user) VALUES (?,?,?,?,?,?,?,?,?)",
                      (file_id, listing_id, kind if kind in FILE_KINDS else "Other",
                       (name or "document")[:120], mime, len(data), data,
-                      datetime.now(timezone.utc).isoformat()))
+                      datetime.now(timezone.utc).isoformat(), actor()))
         conn.commit()
     finally:
         conn.close()
@@ -129,8 +132,9 @@ def list_deal_files(listing_id: str) -> list[dict]:
     conn = _db.get_conn()
     try:
         _ensure_tables(conn)
-        rows = conn.execute("SELECT id, kind, name, mime, size, uploaded_at FROM deal_files "
-                            "WHERE listing_id=? ORDER BY uploaded_at DESC", (listing_id,)).fetchall()
+        rows = conn.execute("SELECT id, kind, name, mime, size, uploaded_at, by_user "
+                            "FROM deal_files WHERE listing_id=? ORDER BY uploaded_at DESC",
+                            (listing_id,)).fetchall()
     finally:
         conn.close()
     return [dict(r) for r in rows]

@@ -9,8 +9,10 @@ import database as _db
 
 
 def _ensure(conn) -> None:
+    from database.personal import ensure_by_user
     conn.execute("CREATE TABLE IF NOT EXISTS starred ("
                  "listing_id TEXT PRIMARY KEY, starred_at TEXT NOT NULL)")
+    ensure_by_user(conn, "starred")             # who starred it
 
 
 def set_starred(listing_id: str, on: bool) -> None:
@@ -18,8 +20,10 @@ def set_starred(listing_id: str, on: bool) -> None:
     try:
         _ensure(conn)
         if on:
-            conn.execute("INSERT OR IGNORE INTO starred (listing_id, starred_at) VALUES (?, ?)",
-                         (listing_id, datetime.now(timezone.utc).isoformat()))
+            from database.personal import actor
+            conn.execute("INSERT OR IGNORE INTO starred (listing_id, starred_at, by_user) "
+                         "VALUES (?, ?, ?)",
+                         (listing_id, datetime.now(timezone.utc).isoformat(), actor()))
         else:
             conn.execute("DELETE FROM starred WHERE listing_id = ?", (listing_id,))
         conn.commit()

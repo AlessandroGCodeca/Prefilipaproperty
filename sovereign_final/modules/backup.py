@@ -204,6 +204,9 @@ _USER_TABLES = {
     "starred":            "SELECT * FROM starred ORDER BY starred_at",
     "viewing":            "SELECT * FROM viewing ORDER BY listing_id",          # UX4
     "saved_searches":     "SELECT * FROM saved_searches ORDER BY name",         # UX1
+    # Who can log in, without the password hashes (those stay in the .db copy).
+    "accounts":           "SELECT username, role, disabled, created_at, last_login_at "
+                          "FROM accounts ORDER BY username",
 }
 
 

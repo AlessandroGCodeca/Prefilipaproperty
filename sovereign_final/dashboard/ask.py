@@ -85,8 +85,12 @@ def render(l: dict, demo: bool, cz: bool, deal_score=None, deal_grade=None) -> N
                                    "e.g. What if I let it furnished? Why is the grade C?"))
     answers = st.session_state.setdefault("_ask_answers", {})
     facts = card_facts(l, deal_score, deal_grade)
-    if st.button("ZEPTAT SE" if cz else "ASK", key=f"ask_b_{lid}", disabled=not q.strip()):
+    from dashboard import access
+    if st.button("ZEPTAT SE" if cz else "ASK", key=f"ask_b_{lid}",
+                 disabled=not q.strip() or access.member(), help=access.help_for(None)):
         k = _key(lid, q, facts)
+        if access.refuse():
+            return
         if k not in answers:
             with st.spinner("Claude čte kartu…" if cz else "Claude is reading the card…"):
                 answers[k] = (q.strip(), ask_about_flat(q, facts))

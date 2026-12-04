@@ -369,7 +369,11 @@ def _stale_step(progress):
 
 
 def dispatch(sb) -> None:
-    """Start the step of the sidebar button clicked on this run, as a job."""
+    """Start the step of the sidebar button clicked on this run, as a job.
+    Only the admin's clicks start one (dashboard/access.py)."""
+    from dashboard import access
+    if access.member():
+        return
     import scheduler
     from dashboard.sidebar import portal_label
     # Each Slovak portal's button label, by its source ("bazos" → "🇸🇰 Bazos.sk").

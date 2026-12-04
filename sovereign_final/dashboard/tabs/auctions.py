@@ -6,6 +6,7 @@ announcement says once Claude has read it.
 
 import streamlit as st
 
+from dashboard import access
 from dashboard.fmt import esc, safe_url
 from modules.redact import redact
 
@@ -28,8 +29,9 @@ def render(v) -> None:
     c1, c2 = st.columns([1, 3])
     with c1:
         if st.button("🔄 READ THE REGISTER", key="auct_refresh", width="stretch",
-                     disabled=v.using_demo,
-                     help="The next six weeks' auctions; the daily run does this too."):
+                     disabled=v.using_demo or access.member(),
+                     help=access.help_for("The next six weeks' auctions; the daily run does "
+                                          "this too.")) and not access.refuse():
             with st.spinner("Reading the register…"):
                 try:
                     got = auctions_sk.refresh()
@@ -83,9 +85,11 @@ def render(v) -> None:
             with b2:
                 if r.get("doc_url") and doc_reader.enabled() and st.button(
                         "📄 READ ANNOUNCEMENT", key=f"auct_read_{r['act_id']}", width="stretch",
-                        disabled=v.using_demo,
-                        help="Claude reads the published announcement (usually a scan): "
-                             "town, size, lowest bid, valuation, deposit, viewings."):
+                        disabled=v.using_demo or access.member(),
+                        help=access.help_for(
+                            "Claude reads the published announcement (usually a scan): "
+                            "town, size, lowest bid, valuation, deposit, viewings.")) \
+                        and not access.refuse():
                     with st.spinner("Claude is reading the announcement…"):
                         try:
                             got = auctions_sk.read_announcement(r["act_id"])
