@@ -706,13 +706,14 @@ def upsert_listing(data: dict):
                 and (data.get("district") or "").strip()):
             _drop_cashflow_score(conn, data["id"])
         # A corrected size or room count (a portal's 55 m² that was 65 m²):
-        # the rent, the price per m² and the grade all move with it.
+        # the rent, the price per m² and the grade all move with it. So does
+        # a room count the row had none of.
         if existing:
             new_size, old_size = data.get("size_m2") or 0, existing[7] or 0
             new_rooms, old_rooms = data.get("rooms"), existing[8]
             if ((new_size > 0 and old_size > 0 and abs(new_size - old_size) > 0.5)
-                    or (new_rooms is not None and old_rooms is not None
-                        and float(new_rooms) != float(old_rooms))):
+                    or (new_rooms is not None
+                        and (old_rooms is None or float(new_rooms) != float(old_rooms)))):
                 _drop_cashflow_score(conn, data["id"])
         # A new asking price: log it, and re-score at the new price (a cut
         # can turn a WHITE into a YELLOW — that is the alert worth having).

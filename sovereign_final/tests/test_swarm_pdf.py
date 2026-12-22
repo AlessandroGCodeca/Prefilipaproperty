@@ -23,6 +23,31 @@ def _gone_after_21_days(db, lid):
     db.deactivate_listings([f"https://example.sk/{lid}"])
 
 
+# ── S14: the digest's "gone" ──────────────────────────────────────────────────
+def test_the_digest_counts_a_flat_retired_after_three_unseen_weeks(db, tg, monkeypatch):
+    """The stale check retires a flat 21 days after it was last seen: what
+    went this week is what was announced this week."""
+    from modules import alerts
+    monkeypatch.setattr(config, "ALERT_DIGEST", True)
+    db.upsert_listing(make_listing("here", scraped_at=_now(2), last_seen_at=_now()))
+    alerts.gone_news()                               # the first run's baseline
+    _gone_after_21_days(db, "s1")
+    alerts._mark_sent([("gone", g["id"]) for g in alerts.gone_news()])
+    now = datetime.now(timezone.utc)
+    text = alerts.build_digest(now, alerts.digest_figures(now))
+    assert "1 gone from the portals this week" in text
+    # Announced this week, so not in a digest two weeks on.
+    assert alerts.digest_figures(now + timedelta(days=14))["gone"] == []
+
+
+def test_flats_already_gone_when_alerts_began_are_not_this_weeks(db, tg):
+    from modules import alerts
+    db.upsert_listing(make_listing("here", scraped_at=_now(2), last_seen_at=_now()))
+    _gone_after_21_days(db, "old")
+    alerts.gone_news()                               # notes it, doesn't message it
+    assert alerts.digest_figures(datetime.now(timezone.utc))["gone"] == []
+
+
 # ── Finding 31: no key in what the app stores or shows ────────────────────────
 def test_a_failed_step_stores_no_key(monkeypatch):
     import scheduler
@@ -78,3 +103,31 @@ def test_a_subprocess_error_shows_no_key(monkeypatch):
     assert "1234567890" not in actions._run_in_subprocess("m", "f", {})[1]
     monkeypatch.setattr(actions, "run_killing_tree", lambda *a, **k: ("", REFUSED))
     assert "1234567890" not in actions._run_in_subprocess("m", "f", {})[1]
+
+
+# ── Finding 17: rooms ─────────────────────────────────────────────────────────
+def test_a_room_count_that_arrives_later_rescores_the_flat(db):
+    """The rent and the benchmark both read the rooms: a score made without
+    them is redone, as for a corrected count."""
+    db.upsert_listing(make_listing("r1", price_eur=100_000.0, rooms=None))
+
+    def score():
+        conn = db.get_conn()
+        conn.execute("INSERT OR REPLACE INTO cashflow_scores (listing_id, classification) "
+                     "VALUES ('r1', 'WHITE')")
+        conn.commit()
+        conn.close()
+
+    def scored():
+        conn = db.get_conn()
+        n = conn.execute("SELECT COUNT(*) FROM cashflow_scores").fetchone()[0]
+        conn.close()
+        return n
+    score()
+    db.upsert_listing(make_listing("r1", price_eur=100_000.0, rooms=None))
+    assert scored() == 1                             # nothing new: kept
+    db.upsert_listing(make_listing("r1", price_eur=100_000.0, rooms=1))
+    assert scored() == 0
+    score()
+    db.upsert_listing(make_listing("r1", price_eur=100_000.0, rooms=None))
+    assert scored() == 1                             # a card without them keeps the count

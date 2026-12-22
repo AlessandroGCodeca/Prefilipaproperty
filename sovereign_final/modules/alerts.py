@@ -498,8 +498,13 @@ def digest_figures(now: datetime) -> dict:
     finally:
         conn.close()
     followed = _db.get_followed()
+    # What went this week: last seen this week, or announced as gone in it —
+    # the dashboard retires a flat 21 days after it last saw it. The ones noted
+    # when the alerts began (the baseline's own time) were not this week's news.
+    told = _sent_at("gone")
+    since = max(week_ago, told.get("__baseline__", ""))
     gone = [g for g in gone_followed(retired_only=True)
-            if g["_last_seen"].isoformat() >= week_ago]
+            if g["_last_seen"].isoformat() >= week_ago or told.get(g["id"], "") > since]
     failed = _failed_portals()
     best = sorted((l for l in qualifying_deals() if (l.get("scraped_at") or "") >= week_ago),
                   key=lambda l: -(l["_best"] if l.get("_best") is not None else -1e12))[:3]
