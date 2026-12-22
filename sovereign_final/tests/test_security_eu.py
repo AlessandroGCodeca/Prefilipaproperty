@@ -34,6 +34,21 @@ def test_secret_values_are_masked(monkeypatch):
     assert KEY not in out and "key=***" in out and "12345" in out and "abc" in out
 
 
+@pytest.mark.parametrize("key", [
+    "https://portal.example/arad?a=1&b=2", "abc+def/ghi==klm", "klúč s medzerou"])
+def test_a_key_is_masked_as_a_url_carries_it(monkeypatch, key):
+    """requests quotes the whole URL in its errors, with the key's ":", "/",
+    "+" or "=" percent-encoded: such a key stood in 16 log lines."""
+    import requests
+
+    from modules import redact
+    monkeypatch.setenv("CZ_ARAD_API_KEY", key)
+    url = requests.Request("GET", "https://api.example/data",
+                           params={"api_key": key, "lang": "cs"}).prepare().url
+    out = redact.redact(f"HTTPSConnectionPool: Max retries exceeded with url: {url}")
+    assert out.endswith("https://api.example/data?api_key=***&lang=cs")
+
+
 def test_the_log_filter_masks_messages_and_tracebacks(monkeypatch):
     from modules import redact
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-0123456789abcdef")

@@ -32,9 +32,11 @@ the Czech one in modules/risk_data_cz.
 
 from __future__ import annotations
 
+import html
 import logging
 import math
 import os
+import re
 import time
 
 import requests
@@ -204,10 +206,13 @@ out tags center qt;"""
 # The public Overpass servers are often at capacity: they answer 429, 502,
 # 503 or 504 ("retry using exponential backoff"), or drop the connection
 # mid-handshake (SSLError). Such an answer is tried again after a pause that
-# grows (OSM_BACKOFF_S), on the next server of OVERPASS_URL in turn; a server
-# that refuses outright (406, 403, 400) is not asked again for that point.
+# grows (OSM_BACKOFF_S), on the next server of OVERPASS_URL in turn.
 OSM_RETRY_STATUS = (429, 502, 503, 504)
 OSM_BACKOFF_S = (3, 10, 30)
+# A server that refuses outright (406, 403, 400) refuses every point alike:
+# it is said once and not asked again for OSM_REFUSED_S (or until the next
+# run of a step, reset_osm_pause).
+OSM_REFUSED_S = 6 * 60 * 60
 # After OSM_PAUSE_AFTER points in a row with no answer from any server, the
 # servers are left alone for OSM_PAUSE_S: a run doesn't spend an hour
 # waiting on an outage. The points asked meanwhile get no answer, are not
@@ -216,6 +221,7 @@ OSM_PAUSE_AFTER = 3
 OSM_PAUSE_S = 15 * 60
 _osm_fails_in_row = 0
 _osm_paused_until = 0.0
+_osm_refused_until: dict[str, float] = {}
 
 
 def overpass_urls() -> list[str]:
@@ -223,9 +229,21 @@ def overpass_urls() -> list[str]:
 
 
 def reset_osm_pause() -> None:
-    """Forget the failures in a row (tests; each run of a step may too)."""
+    """Forget the failures in a row and the refusals (tests; each run of a
+    step does too)."""
     global _osm_fails_in_row, _osm_paused_until
     _osm_fails_in_row, _osm_paused_until = 0, 0.0
+    _osm_refused_until.clear()
+
+
+def _osm_error(body: str) -> str:
+    """What an Overpass error page says went wrong. Overpass answers 200 with
+    an HTML page when its database isn't running or the query fails: the
+    reason stands after a bold "Error"."""
+    m = re.search(r"Error\s*</strong>\s*:\s*(.+?)\s*</p>", body or "", re.S)
+    if not m:
+        return "not JSON"
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m.group(1))))[:120]
 
 
 def _one_post(url: str, q: str) -> tuple[str, list[dict] | None, str]:
@@ -242,7 +260,7 @@ def _one_post(url: str, q: str) -> tuple[str, list[dict] | None, str]:
         try:
             payload = r.json()
         except ValueError:
-            return "retry", None, "not JSON"
+            return "retry", None, _osm_error(getattr(r, "text", ""))
         # A query that hit its timeout or memory cap still answers 200,
         # with partial (often empty) elements and a "remark". Empty would
         # read as "nothing nearby", so it counts as no answer.
@@ -263,10 +281,9 @@ def fetch_osm(lat: float, lng: float) -> list[dict] | None:
         return None
     q = overpass_query(lat, lng)
     servers = overpass_urls()
-    refused: set[str] = set()
     whys = []
     for attempt in range(len(OSM_BACKOFF_S) + 1):
-        live = [u for u in servers if u not in refused]
+        live = [u for u in servers if _osm_refused_until.get(u, 0.0) <= now]
         if not live:
             break
         url = live[attempt % len(live)]
@@ -277,12 +294,15 @@ def fetch_osm(lat: float, lng: float) -> list[dict] | None:
         host = url.split("/")[2] if "//" in url else url
         whys.append(f"{host}: {why}")
         if outcome == "refused":
-            refused.add(url)
+            _osm_refused_until[url] = now + OSM_REFUSED_S
+            log.warning(f"    Overpass: {host} refuses this app ({why}) — not asked again in "
+                        "this run. If it goes on, put another server in OVERPASS_URL")
             continue
         if attempt < len(OSM_BACKOFF_S):
             time.sleep(OSM_BACKOFF_S[attempt])
     _osm_fails_in_row += 1
-    log.warning("    Overpass: no answer (" + "; ".join(whys[-4:]) + ")")
+    log.warning("    Overpass: no answer (" + ("; ".join(whys[-4:]) or "every server refuses")
+                + ")")
     if _osm_fails_in_row >= OSM_PAUSE_AFTER:
         _osm_paused_until = time.monotonic() + OSM_PAUSE_S
         log.warning(f"    Overpass: {_osm_fails_in_row} points in a row without an answer — "
