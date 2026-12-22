@@ -40,6 +40,7 @@ import pytz
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import DATA_DIR, LOGS_DIR, PORTALS_SIDE_BY_SIDE
+from modules.redact import redact
 
 log = logging.getLogger("sovereign")
 TZ  = pytz.timezone("Europe/Bratislava")
@@ -184,7 +185,7 @@ def _step(steps: list, n: int, name: str, fn, total: int = STEP_COUNT):
         result, message = fn()
     except Exception as e:
         log.error(f"   ❌ {e}")
-        steps.append({"step": name, "ok": False, "detail": str(e)[:300]})
+        steps.append({"step": name, "ok": False, "detail": redact(e)[:300]})
         return None
     log.info(f"   ✅ {message}")
     steps.append({"step": name, "ok": True, "detail": message})
@@ -217,6 +218,7 @@ def _record_portal(market: str, module: str, started: str, returned, error: str)
     the count of listings it returned. A failure to record is logged, never
     the step's failure."""
     from database import record_portal_run, count_seen_since
+    error = redact(error)           # kept in the database and its backups
     try:
         return record_portal_run(market, source_of(module), started, returned, error)
     except Exception as e:
@@ -254,7 +256,7 @@ def _attempt(fn) -> tuple[bool, object, str]:
     try:
         result, message = fn()
     except Exception as e:
-        return False, None, str(e)
+        return False, None, redact(e)
     return True, result, message
 
 
@@ -508,7 +510,7 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
         log.info("✅ DB ready")
     except Exception as e:
         log.error(f"❌ DB: {e}")
-        error = f"database: {e}"
+        error = f"database: {redact(e)}"
     else:
         lock = (contextlib.nullcontext() if holder else
                 pipeline_state.PipelineLock("scheduler", wait_s=LOCK_WAIT_S))
@@ -587,7 +589,7 @@ def _record_failure(market: str, trigger: str, holder: str | None, error: str) -
     status = {"slot": slot, "attempt": attempt, "trigger": trigger,
               "holder": holder or "scheduler", "state": "failed",
               "started_at": prev.get("started_at") if crashed else now.isoformat(),
-              "finished_at": now.isoformat(), "error": error,
+              "finished_at": now.isoformat(), "error": redact(error),
               "next_retry_at": retry.isoformat() if retry else None,
               "steps": prev.get("steps", []) if crashed else [], "summary": ""}
     if market != "sk":

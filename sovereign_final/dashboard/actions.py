@@ -89,11 +89,11 @@ except Exception as e:
             data = _json.loads(line)
             if data.get("ok"):
                 return data["n"], "", False
-            return None, data.get("error", "Unknown error"), False
+            return None, redact(data.get("error", "Unknown error")), False
         except Exception:
             continue
     stderr = proc.stderr.strip()
-    return None, stderr or "Scraper produced no output", False
+    return None, redact(stderr) or "Scraper produced no output", False
 
 
 def _run_scraper_subprocess(script_name: str) -> tuple[int, str, bool]:
