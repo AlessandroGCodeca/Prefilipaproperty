@@ -1094,7 +1094,8 @@ delete it):
 Of each kind, the newest 7 days are kept, then the newest copy of each of
 the last 4 weeks and of each of the last 6 months: half a year back
 (`BACKUP_KEEP_DAILY`, `BACKUP_KEEP_WEEKLY`, `BACKUP_KEEP_MONTHLY` in `.env`).
-That is also how long an erased owner's deed text can still sit in a backup;
+That is also how long an erased owner's deed text can still sit in a backup
+(the copies saved before a restore go by then too);
 the privacy notice says so from these settings. After the copy, the database
 gets its upkeep: fresh query statistics every run, and once a month a VACUUM
 that gives back the room deleted rows left. Back up now, or put a copy back:
@@ -1111,7 +1112,11 @@ write-ahead log can't corrupt the restored database. Each new copy is opened
 and checked (SQLite's quick_check) before it counts; `python -m modules.backup
 check <file>` checks any copy. A restore refuses a damaged file, and first
 saves the live database as `backups/pre-restore-<time>.db`: restoring the wrong
-copy is undone by restoring that one. The JSON export also lists each deal's
+copy is undone by restoring that one. A live database too damaged to read is
+moved to `backups/pre-restore-<time>.damaged.db` and the copy takes its place;
+one that is only in use is left alone, and the restore says so. A restore never
+changes who can log in: the accounts stay as they are now, not as they were in
+the copy (unless there are none, or the damaged file's can't be read). The JSON export also lists each deal's
 checklist, its documents (their contents are in the .db copy) and your alert
 rules.
 

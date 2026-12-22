@@ -9,6 +9,11 @@
 # This computer's own compose settings (its folder paths): not needed in an image.
 docker-compose.override.yml
 .git
+# The Mac launcher's Python environment ("Start MFC PROPERTY.command"): a Mac's
+# files, of no use in the image.
+.venv/
+venv/
+env/
 data/
 logs/
 backups/
