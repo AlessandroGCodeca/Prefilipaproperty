@@ -9,8 +9,8 @@ for a few days (worth checking it is still listed). They are left out of the
 other sections.
 
 "Since you last looked" is the time of the previous visit, kept in the
-database (app_state 'last_visit'), so it holds across devices; a first visit
-looks back a week.
+database (app_state 'last_visit', one per account), so it holds across devices; a
+first visit looks back a week.
 """
 
 from __future__ import annotations
@@ -35,17 +35,19 @@ def since_last_visit(now: datetime | None = None) -> datetime:
     if "_since" in st.session_state:
         return st.session_state["_since"]
     import database
+    from database import personal
+    mine = personal.key("last_visit")       # one person's visit isn't another's
     now = now or datetime.now(timezone.utc)
     conn = database.get_conn()
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
-        row = conn.execute("SELECT value FROM app_state WHERE key = 'last_visit'").fetchone()
+        row = conn.execute("SELECT value FROM app_state WHERE key = ?", (mine,)).fetchone()
         try:
             since = datetime.fromisoformat(row[0]) if row else now - timedelta(days=7)
         except ValueError:
             since = now - timedelta(days=7)
-        conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES ('last_visit', ?)",
-                     (now.isoformat(),))
+        conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)",
+                     (mine, now.isoformat()))
         conn.commit()
     finally:
         conn.close()

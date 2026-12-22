@@ -291,3 +291,233 @@ def test_the_image_leaves_out_the_mac_launchers_environment():
     with open(os.path.join(here, ".dockerignore"), encoding="utf-8") as f:
         ignored = {line.strip().rstrip("/") for line in f}
     assert {".venv", "venv", "env"} <= ignored
+
+
+# ── A failed title deed outlives its ad ──────────────────────────────────────
+def _flags(conn_fn) -> dict:
+    c = conn_fn()
+    try:
+        return {r[0]: (r[1], r[2]) for r in
+                c.execute("SELECT id, dup_group, dup_lv_failed FROM listings")}
+    finally:
+        c.close()
+
+
+def _set(conn_fn, lid, **cols):
+    c = conn_fn()
+    c.execute(f"UPDATE listings SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
+              (*cols.values(), lid))
+    c.commit()
+    c.close()
+
+
+class TestFailedCopyTakenDown:
+    @pytest.fixture
+    def flats(self, full_db):
+        for lid, source, price in (("n1", "nehnutelnosti", 150_000), ("t1", "topreality", 149_000),
+                                   ("b1", "bazos", 151_000)):
+            db.upsert_listing(make_listing(lid, source=source, price_eur=price, size_m2=60))
+        _set(full_db, "t1", lv_status="REJECTED", lv_checked_at="2026-12-01T06:00:00+00:00",
+             is_active=0)
+        return full_db
+
+    def test_every_copy_still_listed_keeps_the_warning(self, flats):
+        assert db.mark_duplicates() == 2
+        assert _flags(flats) == {"n1": ("n1", 1), "b1": ("n1", 1), "t1": (None, None)}
+
+    def test_another_flat_is_not_marked(self, flats):
+        _set(flats, "t1", floor=7)
+        _set(flats, "n1", floor=2)
+        db.mark_duplicates()
+        # b1 names no floor, but shares its group with a flat on another one.
+        assert {i: f for i, (_g, f) in _flags(flats).items()} == {"n1": None, "b1": None,
+                                                                 "t1": None}
+
+    def test_a_deed_read_clean_since_clears_its_own_listing(self, flats):
+        _set(flats, "n1", lv_status="PASS", lv_checked_at="2026-12-10T06:00:00+00:00")
+        db.mark_duplicates()
+        assert _flags(flats)["n1"][1] is None and _flags(flats)["b1"][1] == 1
+
+    def test_one_read_clean_before_it_failed_does_not(self, flats):
+        _set(flats, "n1", lv_status="PASS", lv_checked_at="2026-11-10T06:00:00+00:00")
+        db.mark_duplicates()
+        assert _flags(flats)["n1"][1] == 1
+
+
+# ── The stale check after a portal went unread ───────────────────────────────
+class TestStaleAfterAGap:
+    @staticmethod
+    def _ago(days):
+        return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+    def _run(self, conn_fn, days_ago, listings=50, source="bazos"):
+        c = conn_fn()
+        c.execute("INSERT INTO portal_runs (market, source, run_at, listings, error) "
+                  "VALUES ('sk', ?, ?, ?, ?)",
+                  (source, self._ago(days_ago), listings, "" if listings else "blocked"))
+        c.commit()
+        c.close()
+
+    def _listing(self, lid, days_ago):
+        db.upsert_listing(make_listing(lid, scraped_at=self._ago(60),
+                                       last_seen_at=self._ago(days_ago)))
+
+    @pytest.fixture
+    def conn_fn(self, full_db):
+        c = full_db()
+        from database.portal_runs import _ensure_portal_runs
+        _ensure_portal_runs(c)
+        c.commit()
+        c.close()
+        return full_db
+
+    def test_the_first_run_after_the_gap_retires_nothing(self, conn_fn):
+        self._listing("a", 25)
+        self._run(conn_fn, 25)
+        for d in range(1, 25):
+            self._run(conn_fn, d, listings=0)       # blocked
+        self._run(conn_fn, 0)
+        assert db.deactivate_stale_listings(days=21, market="sk", sources=["bazos"]) == 0
+
+    def test_it_goes_once_unseen_for_as_long_as_the_portal_was_read(self, conn_fn):
+        self._listing("a", 40)
+        self._run(conn_fn, 40)
+        for d in range(0, 15):                      # back for 14 days: 7 + 14
+            self._run(conn_fn, d)
+        assert db.deactivate_stale_listings(days=21) == 1
+
+    def test_read_every_day_or_once_a_week_it_is_21_days_as_before(self, conn_fn):
+        for every in (1, 7):
+            c = conn_fn()
+            c.execute("DELETE FROM portal_runs")
+            c.execute("DELETE FROM listings")
+            c.commit()
+            c.close()
+            self._listing("old", 22)
+            self._listing("new", 20)
+            for d in range(0, 61, every):
+                self._run(conn_fn, d)
+            assert db.deactivate_stale_listings(days=21) == 1, every
+            c = conn_fn()
+            assert [r[0] for r in c.execute("SELECT id FROM listings WHERE is_active = 1")] == ["new"]
+            c.close()
+
+    def test_a_gap_longer_than_the_run_log_is_still_known(self, conn_fn):
+        self._listing("a", 120)
+        self._run(conn_fn, 121)
+        self._run(conn_fn, 120)
+        db.record_portal_run("sk", "bazos", self._ago(0), returned=50)
+        assert db.deactivate_stale_listings(days=21) == 0
+        c = conn_fn()
+        assert c.execute("SELECT COUNT(*) FROM portal_runs").fetchone()[0] == 2
+        c.close()
+
+
+# ── The database's own upgrades ──────────────────────────────────────────────
+def test_a_point_abroad_is_not_put_back_on_a_listing(full_db):
+    for lid, lat, lng in (("home", 49.22, 18.74), ("abroad", 42.66, 27.73),
+                          ("put_back", 42.66, 27.73)):
+        db.upsert_listing(make_listing(lid))
+        db.upsert_location({**dict.fromkeys(
+            ("nearest_transit_m", "amenity_count", "grocery_count", "pharmacy_count",
+             "school_count", "construction_risk", "noise_flag", "flood_zone",
+             "walkability_score", "industrial_zone", "industrial_zone_name", "location_score",
+             "location_tier")), "listing_id": lid, "lat": lat, "lng": lng,
+            "scored_at": "2026-12-01"})
+    _set(full_db, "home", lat=None, lng=None, coords_source=None)
+    _set(full_db, "put_back", lat=42.66, lng=27.73, coords_source="geocode")   # an earlier start
+    for _ in range(2):
+        db.init_db()
+        c = full_db()
+        rows = {r[0]: tuple(r)[1:] for r in
+                c.execute("SELECT id, lat, lng, coords_source FROM listings")}
+        c.close()
+        assert rows == {"home": (49.22, 18.74, "geocode"), "abroad": (None, None, None),
+                        "put_back": (None, None, None)}
+
+
+@pytest.mark.parametrize("ensure, table, column", [
+    (lambda c: __import__("database.personal").personal.ensure_by_user(c, "annotations"),
+     "annotations", "by_user"),
+    (db._ensure_enrichment_columns, "listings", "lv_soft_flags"),
+    (db._ensure_market_columns, "listings", "currency"),
+    (db._ensure_location_columns, "location_scores", "risk_tried_at"),
+    (db._ensure_cashflow_columns, "cashflow_scores", "model_version"),
+    (db._ensure_rent_comps_columns, "rent_comps", "eur_per_m2"),
+    (db._ensure_dev_project_column, "listings", "is_dev_project"),
+])
+def test_two_processes_can_upgrade_one_database(live, ensure, table, column):
+    """The second one read "missing" before the first added the column."""
+    class Late:
+        """A connection whose PRAGMA table_info is from a moment ago."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, sql, *args):
+            got = self.conn.execute(sql, *args)
+            if "table_info" in sql and f"({table})" in sql:
+                return [r for r in got.fetchall() if r[1] != column]
+            return got
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+    conn = db.get_conn()
+    try:
+        ensure(conn)
+        ensure(Late(conn))
+        assert column in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    finally:
+        conn.close()
+
+
+def test_since_your_last_visit_is_your_own(live, monkeypatch):
+    import streamlit as st
+
+    from dashboard.tabs import today
+    from database import accounts
+
+    def visit(name, when):
+        monkeypatch.setattr(st, "session_state", {})
+        monkeypatch.setattr("database.personal.actor", lambda: name)
+        return today.since_last_visit(when)
+    day = datetime(2026, 12, 15, 9, tzinfo=UTC)
+    visit("", day)                                   # before there were accounts
+    accounts.create("anna", "correct horse battery")
+    accounts.create("bea1", "blue paper lantern sky")
+    assert visit("anna", day + timedelta(days=3)) == day       # the owner's, taken over
+    assert visit("bea1", day + timedelta(days=6)) == day - timedelta(days=1)    # their first
+    assert visit("anna", day + timedelta(days=6, hours=1)) == day + timedelta(days=3)
+
+
+# ── Keys and rates ───────────────────────────────────────────────────────────
+def test_a_failed_ping_does_not_log_the_ping_address(monkeypatch, caplog):
+    import requests
+
+    from modules import heartbeat, redact
+    secret = "0b7c1f3e-1111-2222-3333-444455556666"
+    monkeypatch.setenv("HEALTHCHECK_URL", f"https://hc-ping.com/{secret}")
+    error = (f"HTTPSConnectionPool(host='hc-ping.com', port=443): Max retries exceeded with "
+             f"url: /{secret}/start (Caused by NameResolutionError)")
+
+    def down(*a, **k):
+        raise requests.ConnectionError(error)
+    assert heartbeat.ping("start", post=down) is False
+    assert secret not in caplog.text and "ConnectionError" in caplog.text
+    assert secret not in redact.redact(error) and "hc-ping.com" in redact.redact(error)
+
+
+def test_removing_the_arad_key_removes_its_error(monkeypatch):
+    from modules import market_rates
+    monkeypatch.setattr(market_rates, "fetch_sk", lambda get=None: None)
+    monkeypatch.setenv("CZ_ARAD_API_KEY", "wrong-key")
+    monkeypatch.setenv("CZ_ARAD_RATE_INDICATOR", "X1")
+
+    def refuses(*a, **k):
+        return types.SimpleNamespace(status_code=400, json=lambda: {
+            "message": {"en": "Invalid API key"}})
+    market_rates.refresh(get=refuses)
+    assert "last attempt failed" in market_rates.describe("cz")
+    monkeypatch.setenv("CZ_ARAD_API_KEY", "")
+    market_rates.refresh(get=refuses)
+    assert "last attempt failed" not in market_rates.describe("cz")

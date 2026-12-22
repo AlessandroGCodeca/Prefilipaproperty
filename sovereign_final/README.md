@@ -473,6 +473,8 @@ and a portal button's) records how many listings its portal returned
 (`portal_runs`), and a portal with none, or a failure, on its last 2 runs gets
 a ⚠ warning above the tabs until it returns listings again. 🧹 CLEAN STALE
 leaves such a portal's listings alone too.
+Time in which a portal wasn't read (blocked, or the computer off) doesn't
+count: of the time between two good runs, at most 7 days do.
 A nehnutelnosti listing is deactivated sooner, the moment any read of its page
 finds a grid of similar listings where the listing was — that is what a
 removed listing's URL serves.

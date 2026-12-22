@@ -4,6 +4,7 @@ and the small query helpers every topic shares (market filter, table check).
 """
 
 import logging
+import sqlite3
 
 import database as _db  # get_conn through the package: tests swap database.get_conn
 
@@ -372,12 +373,23 @@ CREATE TABLE IF NOT EXISTS property_tax_cz (
 """
 
 
+def add_column(conn, table: str, name: str, sqltype: str) -> None:
+    """ALTER TABLE … ADD COLUMN, for a column just seen to be missing. The
+    dashboard and the scheduler can both be upgrading the file: the one that
+    comes second finds the column there, which is what it wanted."""
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column name" not in str(e):
+            raise
+
+
 def _ensure_dev_project_column(conn):
     """Add is_dev_project column to existing DBs that pre-date this column.
     Safe no-op when the column already exists."""
     cols = [row[1] for row in conn.execute("PRAGMA table_info(listings)")]
     if "is_dev_project" not in cols:
-        conn.execute("ALTER TABLE listings ADD COLUMN is_dev_project INTEGER DEFAULT 0")
+        add_column(conn, "listings", "is_dev_project", "INTEGER DEFAULT 0")
         conn.commit()
 
 
@@ -430,7 +442,7 @@ def _ensure_cashflow_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(cashflow_scores)")]
     for name, sqltype in _CASHFLOW_NEW_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE cashflow_scores ADD COLUMN {name} {sqltype}")
+            add_column(conn, "cashflow_scores", name, sqltype)
     if cols and "market_discount" not in cols:
         n = conn.execute("DELETE FROM cashflow_scores").rowcount
         conn.execute(
@@ -526,7 +538,7 @@ def _ensure_enrichment_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(listings)")]
     for name, sqltype in _ENRICHMENT_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE listings ADD COLUMN {name} {sqltype}")
+            add_column(conn, "listings", name, sqltype)
     conn.commit()
 
 
@@ -548,14 +560,14 @@ def _ensure_location_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(location_scores)")]
     for name, sqltype in _LOCATION_NEW_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE location_scores ADD COLUMN {name} {sqltype}")
+            add_column(conn, "location_scores", name, sqltype)
     conn.commit()
 
 
 def _ensure_rent_comps_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(rent_comps)")]
     if "eur_per_m2" not in cols:
-        conn.execute("ALTER TABLE rent_comps ADD COLUMN eur_per_m2 REAL")
+        add_column(conn, "rent_comps", "eur_per_m2", "REAL")
     conn.commit()
     if cols and "market" not in cols:
         _rebuild_rent_comps_with_market(conn)
@@ -621,7 +633,7 @@ def _ensure_market_columns(conn):
         cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
         for name, sqltype in _MARKET_COLUMNS.items():
             if name not in cols:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
+                add_column(conn, table, name, sqltype)
     conn.commit()
 
 
@@ -650,17 +662,28 @@ def _backfill_listing_coords(conn):
     their listings. upsert_location now mirrors coordinates as it writes, but
     rows scored before that fix left listings.lat/lng NULL — and the satellite
     view / MAPS buttons read the listing columns. Idempotent (fills NULLs only).
-    Those coordinates were geocoded from the address, so they're marked so."""
+    Those coordinates were geocoded from the address, so they're marked so.
+
+    A point outside the listing's country (a flat abroad, a namesake village)
+    is left out, as upsert_location leaves it out, and taken off the listings
+    an earlier version of this put it on."""
+    from scraper.geo import as_pin
     _ensure_enrichment_columns(conn)
-    conn.execute("""
-        UPDATE listings SET
-            lat = (SELECT lc.lat FROM location_scores lc WHERE lc.listing_id = listings.id),
-            lng = (SELECT lc.lng FROM location_scores lc WHERE lc.listing_id = listings.id),
-            coords_source = 'geocode'
-        WHERE lat IS NULL
-          AND EXISTS (SELECT 1 FROM location_scores lc
-                      WHERE lc.listing_id = listings.id AND lc.lat IS NOT NULL)
-    """)
+    _ensure_market_columns(conn)
+    outside = [(lid,) for lid, lat, lng, market in conn.execute(
+                   "SELECT id, lat, lng, market FROM listings "
+                   "WHERE coords_source = 'geocode' AND lat IS NOT NULL").fetchall()
+               if not as_pin(lat, lng, market or "sk")]
+    conn.executemany("UPDATE listings SET lat = NULL, lng = NULL, coords_source = NULL "
+                     "WHERE id = ?", outside)
+    found = conn.execute(
+        "SELECT l.id, lc.lat, lc.lng, l.market FROM listings l "
+        "JOIN location_scores lc ON lc.listing_id = l.id "
+        "WHERE l.lat IS NULL AND lc.lat IS NOT NULL").fetchall()
+    conn.executemany("UPDATE listings SET lat = ?, lng = ?, coords_source = 'geocode' "
+                     "WHERE id = ?",
+                     [(lat, lng, lid) for lid, lat, lng, market in found
+                      if as_pin(lat, lng, market or "sk")])
     conn.commit()
 
 

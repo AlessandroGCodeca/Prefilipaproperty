@@ -19,13 +19,16 @@ run where every listing was already fresh returns 0 and still saw them all.
 from datetime import datetime, timedelta, timezone
 
 import database as _db  # get_conn through the package: tests swap database.get_conn
-from database.schema import _ensure_market_columns
+from database.schema import _ensure_market_columns, _has_table
 
 # Runs in a row with no listings (or an error) before the dashboard flags a
 # portal: one bad run is often a portal's passing hiccup.
 QUIET_RUNS = 2
 # How long the run log is kept.
 KEEP_DAYS = 90
+# The stale check counts at most this much of the time between two runs that
+# read a portal: enough for someone who runs the pipeline once a week.
+MAX_GAP = timedelta(days=7)
 
 _DDL = """
     CREATE TABLE IF NOT EXISTS portal_runs (
@@ -78,11 +81,37 @@ def record_portal_run(market: str, source: str, started: str, returned: int | No
         _ensure_portal_runs(conn)
         conn.execute("INSERT INTO portal_runs (market, source, run_at, listings, error) "
                      "VALUES (?,?,?,?,?)", (market, source, when, listings, (error or "")[:300]))
-        conn.execute("DELETE FROM portal_runs WHERE run_at < ?", (cutoff,))
+        # The last good run before the cutoff stays: it says how long the
+        # portal then went unread (unseen_cutoff).
+        conn.execute("DELETE FROM portal_runs WHERE run_at < ? AND id NOT IN ("
+                     "SELECT MAX(id) FROM portal_runs WHERE run_at < ? AND listings > 0 "
+                     "AND error = '' GROUP BY market, source)", (cutoff, cutoff))
         conn.commit()
     finally:
         conn.close()
     return listings
+
+
+def unseen_cutoff(conn, source: str, days: int, now: datetime | None = None) -> str:
+    """Listings of `source` last seen before this (UTC ISO) went unseen for
+    `days` days in which the portal was being read. Of the time between two
+    good runs, only MAX_GAP counts. Before the first good run on record
+    nothing is known, and all of it counts."""
+    t, left = now or datetime.now(timezone.utc), timedelta(days=days)
+    good = (conn.execute("SELECT run_at FROM portal_runs WHERE source = ? AND listings > 0 "
+                         "AND error = '' ORDER BY run_at DESC", (source,)).fetchall()
+            if _has_table(conn, "portal_runs") else [])
+    for (run_at,) in good:
+        try:
+            run = datetime.fromisoformat(run_at)
+        except (TypeError, ValueError):
+            continue
+        counts = min(t - run, MAX_GAP)
+        if counts >= left:
+            break
+        left -= max(counts, timedelta(0))
+        t = min(t, run)
+    return (t - left).isoformat()
 
 
 def portal_runs(market: str | None = None, last: int = QUIET_RUNS) -> dict[tuple, list[dict]]:
@@ -143,7 +172,8 @@ def portal_health(days: int = 7, now: datetime | None = None) -> dict[tuple, dic
         _ensure_portal_runs(conn)
         rows = conn.execute(
             "SELECT market, source, run_at, listings, error FROM portal_runs "
-            "ORDER BY run_at, id").fetchall()
+            "WHERE run_at >= ? ORDER BY run_at, id",
+            ((now - timedelta(days=KEEP_DAYS)).isoformat(),)).fetchall()
     finally:
         conn.close()
     out: dict[tuple, dict] = {}
