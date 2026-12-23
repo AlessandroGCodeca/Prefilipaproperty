@@ -125,7 +125,12 @@ def render(v) -> None:
             from dashboard.listing_cache import page_context
             closed = {k: s for k, s in page_context()[1].items() if s.get("stage") == "CLOSED"}
             if closed:
-                rows_by_id = {l["id"]: l for l in v.data if l["id"] in closed}
+                # The page's own rows first (they carry the rent and fee); a
+                # flat that is sold leaves the portal, so the rest come from
+                # the deals, which keep it.
+                from database import get_tracked_listings
+                rows_by_id = {l["id"]: l for l in get_tracked_listings() if l["id"] in closed}
+                rows_by_id.update({l["id"]: l for l in v.data if l["id"] in closed})
                 pick = st.selectbox("Start from a deal (stage CLOSED)", ["—"] + [
                     f"{(l.get('title') or '')[:50]} [{lid[:8]}]" for lid, l in rows_by_id.items()],
                     key="pf_from_deal")
@@ -138,7 +143,9 @@ def render(v) -> None:
                              "rent_monthly": l.get("estimated_rent_eur"),
                              "hoa_monthly": l.get("hoa_monthly"), "listing_id": lid}
         with st.form("pf_add", border=False):
-            vals = _form("pf_new", start, disabled)
+            # A box already on the page keeps its value whatever value= says:
+            # each deal has its own boxes, or picking one filled nothing.
+            vals = _form(f"pf_new{start.get('listing_id', '')}", start, disabled)
             if st.form_submit_button("💾 ADD THIS FLAT", disabled=disabled):
                 try:
                     save_owned_flat({**vals, "listing_id": start.get("listing_id")})
@@ -183,6 +190,10 @@ def render(v) -> None:
                     f'rent {m.get("rent_received") or 0:,.0f} · costs {m.get("costs") or 0:,.0f}'
                     f'{" · empty " + str(m["vacant_days"]) + " d" if m.get("vacant_days") else ""}'
                     f'</span></div>' for m in done), unsafe_allow_html=True)
-            if st.button("🗑 Remove this flat", key=f"pf_del_{f['id']}", disabled=disabled):
+            # Its months go with it and can't be brought back, so it takes a tick.
+            sure = st.checkbox("Yes, remove this flat and its months", key=f"pf_sure_{f['id']}",
+                               disabled=disabled)
+            if st.button("🗑 Remove this flat", key=f"pf_del_{f['id']}",
+                         disabled=disabled or not sure):
                 delete_owned_flat(f["id"])
                 st.rerun()

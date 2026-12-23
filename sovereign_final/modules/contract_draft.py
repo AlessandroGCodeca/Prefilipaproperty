@@ -211,7 +211,7 @@ Podiel na pozemku:    {FILL}
 KUPUJÚCI (Buyer):
   Meno / Spoločnosť: {buyer_name}
   IČO:               {ico}
-  Forma vlastníctva: {ownership}
+  Forma vlastníctva: {'fyzická osoba' if ownership == 'Personal' else ownership}
 
 PREDÁVAJÚCI (Seller):
   [Doplniť notárom — overiť totožnosť a vlastníctvo]

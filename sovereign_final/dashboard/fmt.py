@@ -305,7 +305,7 @@ def amt(l, v, suffix: str = "") -> str:
     """An unsigned amount as a Slovak card always wrote it (€1,234/mo); a
     Czech card's in Kč (1 234 Kč/měs.)."""
     if (l.get("_cur") or "EUR") == "EUR":
-        return f"€{v:,.0f}{suffix}"
+        return fe(v, suffix=suffix, signed=False)
     return money(l, v, suffix, signed=False)
 
 

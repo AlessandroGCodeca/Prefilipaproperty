@@ -61,6 +61,8 @@ def _own_password(me: str) -> None:
     except accounts.AccountError as e:
         st.error(str(e))
         return
+    # This page stays logged in; the account's other ones are logged out.
+    st.session_state[login.PW_MARK_KEY] = accounts.password_mark(me)
     st.success("Password changed.")
 
 

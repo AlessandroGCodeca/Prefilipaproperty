@@ -49,22 +49,32 @@ def render(v) -> None:
             ownership  = st.radio("Structure", ["Personal", "s.r.o."], horizontal=True)
         with f2:
             st.markdown("**DEAL**")
+            # Keyed by the flat and its price: without it, two flats at the same
+            # asking price shared one box, and a price agreed for one went into
+            # the other's contract.
+            fk = f"{sel3['id']}_{int(sel3.get('price_eur') or 0)}"
             if close_cz:
                 # The deposit default is the Slovak one (€2 000) in crowns, rounded.
                 agreed  = st.number_input("Agreed Price Kč", value=int(sel3.get("price_eur") or 0),
-                                          step=10_000)
+                                          step=10_000, key=f"close_price_{fk}")
                 notary  = st.text_input("Advokát / notář")
                 escrow  = st.checkbox("Úschova kupní ceny (escrow hold)", value=True)
-                deposit = st.number_input("Deposit Kč (záloha)", 0, 2_000_000, 50_000, 10_000)
+                deposit = st.number_input("Deposit Kč (záloha)", 0, 2_000_000, 50_000, 10_000,
+                                          key=f"close_dep_{fk}")
             else:
-                agreed     = st.number_input("Agreed Price €", value=int(sel3.get("price_eur") or 0), step=500)
+                agreed     = st.number_input("Agreed Price €", value=int(sel3.get("price_eur") or 0), step=500,
+                                             key=f"close_price_{fk}")
                 notary     = st.text_input("Notár Name")
                 escrow     = st.checkbox("Notárska úschova (escrow hold)", value=True)
-                deposit    = st.number_input("Deposit € (earnest money)", 0, 50000, 2000, 500)
+                deposit    = st.number_input("Deposit € (earnest money)", 0, 50000, 2000, 500,
+                                             key=f"close_dep_{fk}")
 
         if st.button("GENERATE CONTRACT DRAFT", width="stretch"):
             if not buyer_name.strip():
                 st.error("Enter buyer name first.")
+            elif agreed <= 0 or deposit > agreed:
+                # The draft would state a price of 0 or a balance below zero.
+                st.error("Check the agreed price: it must be above zero and cover the deposit.")
             else:
                 # Bratislava time on the draft, the note, their file names and
                 # EARLIER DRAFTS alike, whatever the host's clock is set to.

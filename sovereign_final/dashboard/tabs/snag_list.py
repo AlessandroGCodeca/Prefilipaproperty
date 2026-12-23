@@ -79,7 +79,8 @@ def sort_listings(listings, how, v):
     """The list in the order picked; "Best value" keeps the page's own order
     (deepest sensible discount first)."""
     if how == "Biggest discount":
-        return sorted(listings, key=lambda l: l.get("market_discount") or -9, reverse=True)
+        return sorted(listings, reverse=True, key=lambda l: -9 if l.get("market_discount") is None
+                      else l["market_discount"])
     if how == "Highest surplus":
         return sorted(listings, key=lambda l: v.surplus(l) if v.surplus(l) is not None
                       else -1e12, reverse=True)

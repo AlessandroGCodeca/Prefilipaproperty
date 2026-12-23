@@ -62,6 +62,7 @@ RESUME_TTL_S = 60
 _tickets: dict[str, tuple[float, str]] = {}   # sha256 of a ticket → (expires, username)
 
 USER_KEY = "_user"                # st.session_state: {"username", "role"} with accounts
+PW_MARK_KEY = "_pw_mark"          # ... and the mark of the password it was logged in with
 
 
 def _now() -> float:
@@ -270,7 +271,11 @@ def resume_session() -> None:
             from database import accounts
             user = current_user()
             account = accounts.get(user["username"]) if user else None
-            if not account or account["disabled"]:
+            mark = accounts.password_mark(user["username"]) if account else ""
+            # A password is changed because someone else may know it: a page
+            # opened with the old one is logged out too.
+            if (not account or account["disabled"]
+                    or st.session_state.setdefault(PW_MARK_KEY, mark) != mark):
                 log_out()
                 st.session_state["_mode"] = m
                 return
