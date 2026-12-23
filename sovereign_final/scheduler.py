@@ -10,7 +10,8 @@ past the next 06:00 then runs the markets that 06:00 still owes.
 A run succeeds when at least one portal returned listings; a portal that
 returns none fails its step, and its listings are not retired as stale
 (each portal's count per run: database/portal_runs.py). A failed run (every scraper
-blocked, say) is retried hourly, up to three times; each attempt's outcome is
+blocked, say) is retried hourly, up to three times, and one that found no
+internet every ten minutes, uncounted; each attempt's outcome is
 written to data/pipeline_status.json, which the dashboard shows.
 Keep this running alongside the dashboard.
 
@@ -27,8 +28,10 @@ run_pipeline() with no market is the Slovak pipeline, exactly as before.
 import contextlib
 import importlib
 import logging, sys, os
+import socket
 import threading
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -124,7 +127,15 @@ MAX_ATTEMPTS = 4
 # How long a run waits for a dashboard button's job to finish.
 LOCK_WAIT_S  = 3600
 
-# Each market's portals, in the order its pipeline reads them.
+# A run needs the internet: when the computer has just woken, the Wi-Fi may
+# still be coming back. The scheduler's run waits this long for it, then gives
+# up for OFFLINE_RETRY without using up one of the day's attempts.
+NETWORK_WAIT_S, NETWORK_POLL_S = 300, 15
+OFFLINE_RETRY = timedelta(minutes=10)
+OFFLINE = "no internet connection"
+
+# Each market's portals, in the order its pipeline reads them. A portal's name
+# is also its host (online() looks it up).
 SCRAPERS = {
     "sk": (("Nehnutelnosti.sk", "scraper.nehnutelnosti"),
            ("Bazos.sk",         "scraper.bazos"),
@@ -159,6 +170,31 @@ def active_markets() -> list[str]:
 FILL_DETAILS_LIMIT = 100
 
 
+def online(market_codes) -> bool:
+    """Whether the name of any of these markets' portals can be looked up. Behind a
+    proxy the lookups are the proxy's, so there it is taken as yes."""
+    if urllib.request.getproxies().get("https"):
+        return True
+    for m in market_codes:
+        for host, _module in SCRAPERS.get(m, ()):
+            try:
+                socket.getaddrinfo(host.lower(), 443)
+                return True
+            except (OSError, UnicodeError):
+                continue
+    return False
+
+
+def _wait_for_network(market_codes) -> bool:
+    """Wait up to NETWORK_WAIT_S for the internet; whether it is there."""
+    for left in range(NETWORK_WAIT_S // NETWORK_POLL_S, -1, -1):
+        if online(market_codes):
+            return True
+        if left:
+            time.sleep(NETWORK_POLL_S)
+    return False
+
+
 def retry_due(now: datetime, last_run: datetime | None, status: dict | None) -> bool:
     """Whether a failed run should be tried again now: no run has succeeded
     since the last 06:00, the latest attempt (this slot's) failed, and its
@@ -178,7 +214,11 @@ def retry_due(now: datetime, last_run: datetime | None, status: dict | None) -> 
 def _step(steps: list, n: int, name: str, fn, total: int = STEP_COUNT):
     """Run one pipeline step: log it, record its outcome in `steps`, and
     never let it stop the run. fn returns (result, message); the result is
-    returned, or None when the step raised."""
+    returned, or None when the step raised. A run whose lock another run took
+    over stops here (pipeline_state.LockLost)."""
+    from modules import pipeline_state
+    if pipeline_state.lock_lost():
+        raise pipeline_state.LockLost()
     log.info(f"Step {n}/{total} — {name}")
     try:
         result, message = fn()
@@ -232,15 +272,20 @@ def _scrape(module: str, call=call_here, market: str = "sk"):
     listings — blocked behind a 200, or a page layout the parser no longer
     matches — fails its step, so the run says so and its listings are not
     retired as stale (housekeeping retires only the portals that returned
-    listings). Each run's count is recorded for the dashboard."""
+    listings). Each run's count is recorded for the dashboard. With no
+    internet nothing is: that says nothing about the portal."""
     def run():
         from database.portal_runs import now_iso
         started = now_iso()
         try:
             n = call(module, "run", max_pages=10)
         except Exception as e:
+            if not online([market]):
+                raise RuntimeError(OFFLINE) from e
             _record_portal(market, module, started, 0, f"{type(e).__name__}: {e}")
             raise
+        if not n and not online([market]):
+            raise RuntimeError(OFFLINE)
         seen = _record_portal(market, module, started, n, "")
         if not seen:
             raise RuntimeError("returned no listings — blocked, or its page layout changed; "
@@ -312,16 +357,18 @@ def _run_steps(steps: list, call=call_here, progress=None,
     Every step works on `market`'s listings only."""
     if market != "sk":
         return _run_market_steps(steps, market, call, progress)
+    offline = False
 
     def step(n, name, fn):
         if progress:
             progress(n, STEP_COUNT, name)
-        return _step(steps, n, name, fn)
+        return _step(steps, n, name, _skip if offline and name in _NET_STEPS else fn)
 
     from modules.backup import run_backup
     step(1, "Backup", lambda: (None, run_backup()))
 
     scraped = _scrape_portals(steps, "sk", call, progress, 2, STEP_COUNT)
+    offline = not scraped and not online(["sk"])
 
     # Listings the scrapers saved without a price, a size or a district: a
     # listing with no price or size is never scored, and the daily scrape
@@ -354,8 +401,17 @@ def _run_steps(steps: list, call=call_here, progress=None,
         step(i, name, fn)
 
     if not scraped:
-        return False, f"all {len(SCRAPERS['sk'])} scrapers failed"
+        return False, OFFLINE if offline else f"all {len(SCRAPERS['sk'])} scrapers failed"
     return True, ""
+
+
+# The steps that do nothing but wait for timeouts when the internet is gone.
+_NET_STEPS = {"Rent comps (prenájom)", "Rent comps", "LV Debt Filter", "Address Normalization",
+              "Description Enrichment", "Location IQ", "Risk backfill"}
+
+
+def _skip():
+    return None, f"skipped ({OFFLINE})"
 
 
 def _market_steps(market: str, scraped: set) -> list[tuple[str, object]]:
@@ -441,16 +497,18 @@ def _run_market_steps(steps: list, market: str, call=call_here,
     """A non-Slovak market's pipeline: its own portals and rent comps, then
     the steps every market shares (_market_steps), all on its listings."""
     total = step_count(market)
+    offline = False
 
     def step(n, name, fn):
         if progress:
             progress(n, total, name)
-        return _step(steps, n, name, fn, total)
+        return _step(steps, n, name, _skip if offline and name in _NET_STEPS else fn, total)
 
     from modules.backup import run_backup
     step(1, "Backup", lambda: (None, run_backup()))
 
     scraped = _scrape_portals(steps, market, call, progress, 2, total)
+    offline = not scraped and not online([market])
     n = 2 + len(SCRAPERS[market])
 
     def rent():
@@ -464,7 +522,7 @@ def _run_market_steps(steps: list, market: str, call=call_here,
         step(i, name, fn)
 
     if not scraped:
-        return False, f"all {len(SCRAPERS[market])} scrapers failed"
+        return False, OFFLINE if offline else f"all {len(SCRAPERS[market])} scrapers failed"
     return True, ""
 
 
@@ -491,6 +549,7 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
               "state": "running", "started_at": start.isoformat(), "steps": []}
     if market != "sk":
         status["market"] = market
+    _keep_missed_day(prev, slot, market)
     try:
         pipeline_state.write_status(status, market)
     except OSError as e:
@@ -519,6 +578,10 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
         except pipeline_state.PipelineBusy as busy:
             error = f"{busy} — still busy after {LOCK_WAIT_S // 60} min"
             log.error(f"❌ {error}")
+        except pipeline_state.LockLost:
+            # The status file is the other run's now.
+            log.error(f"❌{tag} Another run took over the pipeline lock: this one stops.")
+            return False
 
     end = datetime.now(TZ)
     summary = ""
@@ -545,7 +608,11 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
         if last_slot(end).isoformat() != slot:
             slot, attempt = last_slot(end).isoformat(), 1
             status.update(slot=slot, attempt=attempt)
-        retry = end + RETRY_AFTER if attempt < MAX_ATTEMPTS else None
+        if error == OFFLINE:            # not an attempt at the portals: not counted
+            attempt -= 1
+            status["attempt"] = attempt
+        retry = (end + (OFFLINE_RETRY if error == OFFLINE else RETRY_AFTER)
+                 if attempt < MAX_ATTEMPTS else None)
         if holder and holder != "scheduler":   # ▶ RUN EVERYTHING: no scheduler may be running to retry
             then = "Click ▶ RUN EVERYTHING to try again."
         elif retry:
@@ -570,6 +637,69 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
     return ok
 
 
+def _keep_missed_day(prev: dict, slot: str, market: str) -> None:
+    """`prev`, about to be written over by the run of another day, says that
+    its own day failed: keep that for the next Telegram message, unless you
+    were told already (alerts.keep_failure). A ▶ RUN EVERYTHING you started
+    yourself told you on the page."""
+    if (prev.get("state") != "failed" or prev.get("slot") in (None, slot)
+            or prev.get("trigger") == "dashboard"):
+        return
+    try:
+        from modules import alerts
+        alerts.keep_failure(market, prev)
+    except Exception as e:
+        log.error(f"Couldn't keep the failed run for the alerts: {type(e).__name__}: {e}")
+
+
+def _record_offline(market: str, trigger: str) -> bool:
+    """The scheduler's run found no internet: say so, with a retry in
+    OFFLINE_RETRY and no attempt counted. False when that was on record for
+    this 06:00 already."""
+    from database import get_pipeline_lock
+    from modules import pipeline_state
+    now = datetime.now(TZ)
+    slot = last_slot(now).isoformat()
+    prev = pipeline_state.read_status(market) or {}
+    if prev.get("state") == "running":
+        try:
+            lock = get_pipeline_lock()
+        except Exception:
+            lock = None
+        if lock and lock.get("holder") == prev.get("holder"):
+            return False                # ▶ RUN EVERYTHING is at it: its own to report
+    _keep_missed_day(prev, slot, market)
+    same = prev.get("slot") == slot
+    status = {"slot": slot, "attempt": prev.get("attempt", 0) if same else 0,
+              "trigger": trigger, "holder": "scheduler", "state": "failed",
+              "started_at": now.isoformat(), "finished_at": now.isoformat(),
+              "error": OFFLINE, "next_retry_at": (now + OFFLINE_RETRY).isoformat(),
+              "steps": [], "summary": ""}
+    if market != "sk":
+        status["market"] = market
+    try:
+        pipeline_state.write_status(status, market)
+    except OSError as e:
+        log.error(f"Couldn't write the run status: {e}")
+    return not (same and prev.get("error") == OFFLINE)
+
+
+def _offline_run(todo: list[str], trigger: str) -> dict[str, bool]:
+    """What is left of a run with no internet: its record, and the day's
+    backup, which needs none."""
+    log.warning(f"❌ {OFFLINE} after {NETWORK_WAIT_S // 60} min. Trying again in "
+                f"{OFFLINE_RETRY.seconds // 60} min; this attempt isn't counted.")
+    if any([_record_offline(m, trigger) for m in todo]):
+        try:
+            from database import init_db
+            from modules.backup import run_backup
+            init_db()
+            log.info(f"   Backup: {run_backup()}")
+        except Exception as e:
+            log.error(f"   Backup: {type(e).__name__}: {e}")
+    return dict.fromkeys(todo, False)
+
+
 def _record_failure(market: str, trigger: str, holder: str | None, error: str) -> None:
     """A market's attempt that raised, or never got the lock, recorded like a
     failed run_pipeline: counted against the day's attempts, with its retry
@@ -592,6 +722,7 @@ def _record_failure(market: str, trigger: str, holder: str | None, error: str) -
               "steps": prev.get("steps", []) if crashed else [], "summary": ""}
     if market != "sk":
         status["market"] = market
+    _keep_missed_day(prev, slot, market)
     try:
         pipeline_state.write_status(status, market)
     except OSError as e:
@@ -624,6 +755,8 @@ def run_all_markets(trigger: str = "06:00", holder: str | None = None,
     note prefixed with its market."""
     from modules import heartbeat, pipeline_state
     todo = list(which or active_markets())
+    if not holder and not _wait_for_network(todo):
+        return _offline_run(todo, trigger)
     total = sum(step_count(m) for m in todo)
     results: dict[str, bool] = {}
     # The outside watcher (HEALTHCHECK_URL) hears the start and the outcome;
@@ -651,6 +784,9 @@ def run_all_markets(trigger: str = "06:00", holder: str | None = None,
             log.warning(f"Market rates not refreshed: {type(e).__name__}: {e}")
         offset = 0
         for m in todo:
+            if pipeline_state.lock_lost():
+                results[m] = False
+                continue
             # The scheduler's run (owed_at: the time it found m owed) may have
             # waited out a ▶ RUN EVERYTHING that ran m since that 06:00.
             if owed_at and not catch_up_due(max(owed_at, datetime.now(TZ)), read_last_run(m)):
@@ -707,6 +843,9 @@ def run_all_markets(trigger: str = "06:00", holder: str | None = None,
                 if m not in results:
                     _record_failure(m, trigger, None, error)
                     results[m] = False
+    if pipeline_state.lock_lost():
+        log.error("❌ Stopped: the run that took over the pipeline lock reports instead.")
+        return results
     log.info("📊 Markets: " + " | ".join(
         f"{m.upper()} {'✅' if ok else '❌'}" for m, ok in results.items()))
     heartbeat.ping("" if results and all(results.values()) else "fail",
@@ -775,7 +914,16 @@ def _run_new_slot(began: datetime) -> None:
         log.info(f"   The run went past {slot:%H:%M}: running "
                  f"{', '.join(m.upper() for m in owed)} for it now...")
         began = slot
-        run_all_markets(trigger="catch-up", which=owed)
+        run_all_markets(trigger="catch-up", which=owed, owed_at=now)
+
+
+def catch_up(now: datetime, owed: list[str]) -> None:
+    """The startup's run of the markets owed one."""
+    with _RUN_GUARD:
+        # owed_at: a ▶ RUN EVERYTHING this waits for may run them meanwhile.
+        run_all_markets(trigger="catch-up", which=owed, owed_at=now)
+        # The scheduler is armed after this: a 06:00 it ran past never fires.
+        _run_new_slot(last_slot(now))
 
 
 def run_daily() -> None:
@@ -845,11 +993,7 @@ if __name__ == "__main__":
     if owed:
         log.info(f"   No run since the last 06:00 for {', '.join(m.upper() for m in owed)} "
                  f"— running now...")
-        with _RUN_GUARD:
-            run_all_markets(trigger="catch-up", which=owed)
-            # The scheduler is armed below: a 06:00 this catch-up ran past
-            # never fires.
-            _run_new_slot(last_slot(now))
+        catch_up(now, owed)
 
     scheduler = BlockingScheduler(timezone=TZ)
     arm(scheduler)

@@ -488,7 +488,8 @@ buttons in sidebar to run manually anytime.
 
 A run **succeeds** when at least one portal was read. When all three scrapers
 fail (blocked, offline) the run is not counted as done: it is retried an hour
-later, up to three times that day, and the dashboard says so — in red at the
+later, up to three times that day (without internet, every ten minutes until
+it is back, and not counted among the three), and the dashboard says so — in red at the
 top of the page, and on the status line under PIPELINE in the sidebar, which
 always shows when the last full run (scheduled or ▶ RUN EVERYTHING) finished,
 what it found, and which steps failed. The details are in
@@ -982,7 +983,8 @@ portals, and the week's three best new deals. `ALERT_DIGEST=0` turns it off.
 
 Nothing new, no message. The first run with alerts on doesn't list the deals
 already on the dashboard; it says how many there are and alerts on new ones
-from then on. An alert Telegram didn't take goes out with the next run.
+from then on. A long day's news comes in more than one message, problems first.
+An alert Telegram didn't take goes out with the next run, a missed day included.
 Messages carry listing facts only — never your notes, buyer names or LV texts.
 
 To set it up:

@@ -1,7 +1,6 @@
 """Backups and restores, the scheduled run, the alerts and the pipeline lock:
 faults found in the December 2026 review, each with the case that showed it."""
 
-import glob
 import os
 import sqlite3
 import sys
@@ -521,3 +520,324 @@ def test_removing_the_arad_key_removes_its_error(monkeypatch):
     monkeypatch.setenv("CZ_ARAD_API_KEY", "")
     market_rates.refresh(get=refuses)
     assert "last attempt failed" not in market_rates.describe("cz")
+
+
+# ── The scheduled run without internet ───────────────────────────────────────
+def at(d, h, mi=0):
+    return TZ.localize(datetime(2026, 12, d, h, mi))
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A settable `now` for the scheduler; time.sleep moves it on."""
+    now = [at(20, 6)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0].astimezone(tz) if tz else now[0].replace(tzinfo=None)
+    monkeypatch.setattr(scheduler, "datetime", Clock)
+
+    def sleep(s):
+        now[0] += timedelta(seconds=s)
+    monkeypatch.setattr(scheduler, "time", types.SimpleNamespace(
+        sleep=sleep, monotonic=time.monotonic))
+    return now
+
+
+@pytest.fixture
+def runs(live, tmp_path, monkeypatch, clock):
+    """The scheduler on its own files, every step a stub that writes down that
+    it ran. runs.offline says whether the internet is gone; runs.works, which
+    portals bring listings."""
+    monkeypatch.setattr(scheduler, "LAST_RUN_FILE", str(tmp_path / "data" / "last_run"))
+    monkeypatch.setattr(pipeline_state, "STATUS_FILE", str(tmp_path / "data" / "status.json"))
+    monkeypatch.setattr(scheduler, "_refresh_fx", lambda: None)
+    monkeypatch.setattr(scheduler, "active_markets", lambda: ["sk"])
+    r = types.SimpleNamespace(did=[], offline=False, works=True)
+    monkeypatch.setattr(scheduler, "online", lambda ms: not r.offline)
+
+    def step(name, answer):
+        def run(*a, **k):
+            r.did.append(name)
+            return answer
+        return run
+
+    def portal(name):
+        def run(max_pages=10):
+            r.did.append(name)
+            if r.offline or not r.works:
+                raise OSError("getaddrinfo failed" if r.offline else "blocked")
+            return 5
+        return run
+    for m in ("nehnutelnosti", "bazos", "topreality"):
+        monkeypatch.setitem(sys.modules, f"scraper.{m}", types.SimpleNamespace(run=portal(m)))
+    for mod, fn, answer in (
+            ("enrich_pending", "run", dict.fromkeys(
+                ("checked", "price", "size", "district", "gone"), 0)),
+            ("scraper.rentals", "run", {}), ("modules.debt_bot", "run_debt_filter", (0, 0, 0)),
+            ("modules.address_enrichment", "run_address_enrichment", 0),
+            ("modules.description_enrichment", "run_description_enrichment", 0),
+            ("modules.cashflow_runner", "run_scoring", 0)):
+        monkeypatch.setitem(sys.modules, mod, types.SimpleNamespace(
+            **{fn: step(mod, answer), "keyword_only": lambda: False}))
+    monkeypatch.setitem(sys.modules, "modules.location_iq", types.SimpleNamespace(
+        run_location_scoring=step("location", 0), run_risk_backfill=step("risk", 0)))
+    return r
+
+
+def test_a_run_waits_for_the_network_of_a_computer_that_just_woke(runs, monkeypatch):
+    asked = []
+
+    def soon(ms):
+        asked.append(ms)
+        return len(asked) > 3
+    monkeypatch.setattr(scheduler, "online", soon)
+    assert scheduler.run_all_markets() == {"sk": True}
+    assert pipeline_state.read_status()["state"] == "ok"
+    assert pipeline_state.read_status()["started_at"] > at(20, 6).isoformat()
+
+
+def test_hours_offline_cost_no_attempt_and_the_day_still_runs(runs, clock):
+    runs.offline = True
+    scheduler.run_daily()
+    st = pipeline_state.read_status()
+    assert runs.did == []                                      # no step tried anything
+    assert st["state"] == "failed" and st["error"] == scheduler.OFFLINE and st["attempt"] == 0
+    while clock[0] < at(20, 12, 30):                           # the 10-minute ticks
+        clock[0] += timedelta(minutes=10)
+        scheduler.retry_failed_run()
+    assert db.portal_runs() == {}                              # no portal looks quiet
+    assert os.listdir(backup.BACKUP_DIR)                       # the day's backup needs no network
+    runs.offline = False
+    clock[0] += timedelta(minutes=10)
+    scheduler.retry_failed_run()
+    st = pipeline_state.read_status()
+    assert st["state"] == "ok" and st["attempt"] == 1
+
+
+def test_a_network_lost_during_the_run_stops_the_steps_that_need_it(runs, monkeypatch):
+    seen = []
+
+    def lost(ms):
+        seen.append(ms)
+        runs.offline = True
+        return len(seen) == 1                                  # there at the start only
+    monkeypatch.setattr(scheduler, "online", lost)
+    assert scheduler.run_all_markets() == {"sk": False}
+    assert set(runs.did) == {"nehnutelnosti", "bazos", "topreality", "modules.cashflow_runner"}
+    st = pipeline_state.read_status()
+    assert st["error"] == scheduler.OFFLINE and st["attempt"] == 0 and st["next_retry_at"]
+    assert len(st["steps"]) == scheduler.STEP_COUNT
+    assert db.portal_runs() == {}
+
+
+def test_portals_that_block_are_still_a_counted_attempt(runs):
+    runs.works = False
+    assert scheduler.run_all_markets() == {"sk": False}
+    st = pipeline_state.read_status()
+    assert st["attempt"] == 1 and "scrapers failed" in st["error"]
+    assert len(db.portal_runs()) == 3 and "modules.debt_bot" in runs.did
+
+
+def test_online_looks_up_the_portals_names(monkeypatch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("scheduler_real", scheduler.__file__)
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    asked = []
+
+    def lookup(host, port):
+        asked.append(host)
+        raise OSError("Temporary failure in name resolution")
+    monkeypatch.setattr(real.socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(real.urllib.request, "getproxies", dict)
+    assert real.online(["sk", "cz"]) is False
+    assert asked == ["nehnutelnosti.sk", "bazos.sk", "topreality.sk", "bezrealitky.cz",
+                     "reality.idnes.cz", "bazos.cz"]
+    monkeypatch.setattr(real.socket, "getaddrinfo", lambda *a: [])
+    assert real.online(["cz"]) is True
+
+
+def test_the_startup_run_leaves_out_what_a_dashboard_run_did_meanwhile(runs, clock, monkeypatch):
+    # It waits for ▶ RUN EVERYTHING's lock, and that run covers the market.
+    clock[0] = at(20, 9)
+    holder = "dashboard: RUN EVERYTHING"
+    lock = pipeline_state.PipelineLock(holder)
+    lock.acquire()
+
+    def finishes(_s):
+        if db.get_pipeline_lock():
+            scheduler.record_run(at(20, 9, 30))
+            clock[0] = at(20, 9, 31)
+            lock.release()
+    monkeypatch.setattr(pipeline_state, "time", types.SimpleNamespace(
+        sleep=finishes, monotonic=time.monotonic))
+    scheduler.catch_up(at(20, 9), ["sk"])
+    assert runs.did == []
+
+
+# ── The pipeline lock when the computer wakes ────────────────────────────────
+def _age_lock(seconds):
+    conn = db.get_conn()
+    conn.execute("UPDATE pipeline_lock SET heartbeat_at = ?",
+                 ((datetime.now(UTC) - timedelta(seconds=seconds)).isoformat(),))
+    conn.commit()
+    conn.close()
+
+
+def test_a_run_whose_computer_slept_keeps_its_lock(live, monkeypatch):
+    from modules import jobs
+    ticks = [1000.0]
+    monkeypatch.setattr(pipeline_state, "_watched", None, raising=False)
+    monkeypatch.setattr(pipeline_state, "time", types.SimpleNamespace(
+        monotonic=lambda: ticks[0], sleep=lambda s: None))
+    assert db.try_lock_pipeline("scheduler", "sleeper", pipeline_state.STALE_AFTER_S) is None
+    status = {"state": "running", "started_at": datetime.now(TZ).isoformat()}
+    _age_lock(3600)                                             # asleep for an hour
+    assert pipeline_state.summarize(status, db.get_pipeline_lock())[0] == "running"
+    said = jobs.start("RUN EVERYTHING", lambda p: ("success", ""))
+    assert "Checking whether it stopped" in said and said.endswith("Try again in a minute.")
+    assert db.heartbeat_pipeline_lock("sleeper")                # its next beat: still alive
+    ticks[0] += 120
+    assert "is running" in jobs.start("RUN EVERYTHING", lambda p: ("success", ""))
+    # A run that really died has no next beat.
+    _age_lock(3600)
+    assert "Checking" in jobs.start("RUN EVERYTHING", lambda p: ("success", ""))
+    ticks[0] += 120
+    assert pipeline_state.summarize(status, db.get_pipeline_lock())[0] == "error"
+    lock = pipeline_state.PipelineLock("dashboard: LV")
+    lock.acquire()
+    lock.release()
+
+
+def test_a_run_that_lost_its_lock_stops_before_its_next_step(runs, monkeypatch):
+    monkeypatch.setattr(pipeline_state, "HEARTBEAT_S", 0.05)
+
+    def taken_over(max_pages=10):
+        conn = db.get_conn()
+        conn.execute("UPDATE pipeline_lock SET token = 'other', holder = 'dashboard: X'")
+        conn.commit()
+        conn.close()
+        pipeline_state.write_status({"state": "running", "holder": "dashboard: X"})
+        time.sleep(0.5)
+        return 5
+    monkeypatch.setattr(sys.modules["scraper.bazos"], "run", taken_over)
+    assert scheduler.run_all_markets() == {"sk": False}
+    assert not {"enrich_pending", "modules.debt_bot"} & set(runs.did)
+    # What the page shows is the other run's.
+    assert pipeline_state.read_status() == {"state": "running", "holder": "dashboard: X"}
+    assert db.get_pipeline_lock()["holder"] == "dashboard: X"
+
+
+# ── Telegram ─────────────────────────────────────────────────────────────────
+@pytest.fixture
+def tg(live, monkeypatch):
+    """Alerts on, already past their first run. tg.sent holds each message;
+    tg.fail_at makes the n-th from now on fail."""
+    from modules import alerts
+    monkeypatch.setattr(config, "TELEGRAM_BOT_TOKEN", "1:never-real")
+    monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(config, "ALERT_FAILURES", True)
+    monkeypatch.setattr(config, "ALERT_DIGEST", False)
+    t = types.SimpleNamespace(sent=[], fail_at=None)
+
+    def send(text):
+        if t.fail_at is not None and len(t.sent) >= t.fail_at:
+            raise alerts.TelegramError("sendMessage: ConnectionError")
+        t.sent.append(text)
+    monkeypatch.setattr(alerts, "send", send)
+    alerts._mark_sent([("deal", "__baseline__"), ("gone", "__baseline__")])
+    return t
+
+
+def _news(monkeypatch, deals=12, cuts=9, title=60):
+    from modules import alerts
+    url = "https://www.nehnutelnosti.sk/detail/" + "x" * 150
+    row = {"title": "Š" * title, "district": "Žilina", "currency": "EUR", "url": url,
+           "price_eur": 90_000.0, "_best": 10.0, "market_discount": 0.3, "lv_status": "PASS",
+           "_class": "GREEN"}
+    monkeypatch.setattr(alerts, "qualifying_deals",
+                        lambda rules=None: [{**row, "id": f"d{i}"} for i in range(deals)])
+    monkeypatch.setattr(alerts, "tracked_cuts", lambda now=None: [
+        {**row, "id": f"c{i}", "title": f"cut{i}", "_stage": "OFFER", "_cut": -0.05,
+         "_key": f"c{i}@x"} for i in range(cuts)])
+    monkeypatch.setattr(alerts, "follow_ups", lambda deals: ([], []))
+    monkeypatch.setattr(alerts, "problems", lambda: [("run:sk:x", "❌ SK run failed: blocked")])
+
+
+def test_a_busy_day_says_everything_problems_first(tg, monkeypatch):
+    from modules import alerts
+    _news(monkeypatch)
+    alerts.run()
+    text = "\n".join(tg.sent)
+    assert "SK run failed" in tg.sent[0].split("new deals")[0]
+    assert all(f"cut{i}</a>" in text for i in range(9))
+    assert "…and 2 more on the dashboard." in text
+    assert all(alerts._length(m) <= alerts.MESSAGE_MAX for m in tg.sent)
+    assert alerts.run() == "nothing new"
+
+
+def test_a_message_too_long_goes_in_parts_each_recorded_when_sent(tg, monkeypatch):
+    from modules import alerts
+    monkeypatch.setattr(alerts, "MESSAGE_MAX", 900)
+    _news(monkeypatch)
+    tg.fail_at = 1                                              # the second part is refused
+    with pytest.raises(alerts.TelegramError):
+        alerts.run()
+    tg.fail_at = None
+    alerts.run()
+    text = "\n".join(tg.sent)
+    assert len(tg.sent) > 2 and "(continued)" in text
+    assert all(alerts._length(m) <= 900 for m in tg.sent)
+    for m in tg.sent:
+        assert m.count("<a ") == m.count("</a>") and m.count("<b>") == m.count("</b>")
+    assert text.count("SK run failed") == 1                     # told once
+    assert all(text.count(f"cut{i}</a>") == 1 for i in range(9))
+    assert alerts.run() == "nothing new"
+
+
+def test_a_day_that_failed_while_telegram_was_out_of_reach_is_told_later(tg, runs, clock):
+    from modules import alerts
+    runs.works, tg.fail_at = False, 0
+    for h in range(6, 10):
+        clock[0] = at(20, h, 5)
+        scheduler.run_all_markets(which=["sk"])
+    assert pipeline_state.read_status()["next_retry_at"] is None and tg.sent == []
+    clock[0], runs.works, tg.fail_at = at(21, 6), True, None
+    scheduler.run_daily()
+    assert "SK run of 20.12. failed" in tg.sent[0] and "scrapers failed" in tg.sent[0]
+    assert alerts.run() == "nothing new"
+
+
+def test_a_failure_already_told_is_not_told_again_the_next_day(tg, runs, clock):
+    runs.works = False
+    for h in range(6, 10):
+        clock[0] = at(20, h, 5)
+        scheduler.run_all_markets(which=["sk"])
+    assert len([m for m in tg.sent if "run failed" in m]) == 1
+    before = len(tg.sent)
+    clock[0], runs.works = at(21, 6), True
+    scheduler.run_daily()
+    assert len(tg.sent) == before
+
+
+def test_a_whole_day_offline_is_told_the_next_morning(tg, runs, clock):
+    runs.offline = True
+    scheduler.run_daily()
+    clock[0], runs.offline = at(21, 6), False
+    scheduler.run_daily()
+    assert "SK run of 20.12. failed" in tg.sent[0] and scheduler.OFFLINE in tg.sent[0]
+
+
+def test_a_sunday_digest_missed_on_sunday_goes_with_the_next_run(tg, monkeypatch):
+    from modules import alerts
+    monkeypatch.setattr(config, "ALERT_DIGEST", True)
+    monkeypatch.setattr(config, "ALERT_DIGEST_DAY", 6)
+    sunday = datetime(2026, 12, 13, 8, tzinfo=UTC)
+    assert alerts.send_digest_if_due(sunday)
+    assert not alerts.send_digest_if_due(sunday + timedelta(days=6))
+    monday = sunday + timedelta(days=8)                         # nothing ran on the 20th
+    assert alerts.send_digest_if_due(monday)
+    assert not alerts.send_digest_if_due(monday + timedelta(days=1))
+    assert alerts.send_digest_if_due(sunday + timedelta(days=14))
