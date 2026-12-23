@@ -1,5 +1,5 @@
 """Date and time-zone slips, and slips in the latest dashboard features:
-a failed answer, a photo that breaks off, photos saved twice, old sessions."""
+a failed answer, a photo that breaks off, photos saved twice, a score beside a running job."""
 
 from datetime import date, datetime, timezone
 
@@ -182,30 +182,6 @@ def test_saving_the_photos_twice_keeps_one_of_each(populated_db, monkeypatch):
     at.button(key="vw_save_ph_g1").click().run()
     assert not at.exception, [e.value for e in at.exception]
     assert kept == ["viewing-a.jpg"]
-
-
-# ── A new password ends the other sessions ───────────────────────────────────
-def test_a_reset_password_logs_other_sessions_out(db, monkeypatch):
-    import streamlit as st
-
-    from database import accounts
-    from dashboard import login
-    accounts.create("owner", "correct horse battery")
-    accounts.create("guest", "correct horse battery")
-    monkeypatch.setattr(login, "mode", lambda: "accounts")
-    monkeypatch.setattr(st, "session_state", type("S", (dict,), {})())
-    st.session_state.update(_authed=True, **{login.USER_KEY: accounts.get("guest")})
-    login.resume_session()
-    login.resume_session()
-    assert st.session_state.get("_authed")
-    accounts.set_password("guest", "another long passphrase")
-    login.resume_session()
-    assert not st.session_state.get("_authed")
-    # The session that changed its own password carries on (dashboard/account.py).
-    st.session_state.update({"_authed": True, login.USER_KEY: accounts.get("guest"),
-                             login.PW_STAMP_KEY: accounts.password_stamp("guest")})
-    login.resume_session()
-    assert st.session_state.get("_authed")
 
 
 # ── READ IT NOW beside a running pipeline ────────────────────────────────────

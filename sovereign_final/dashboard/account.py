@@ -61,8 +61,6 @@ def _own_password(me: str) -> None:
     except accounts.AccountError as e:
         st.error(str(e))
         return
-    # This session goes on; the account's others end.
-    st.session_state[login.PW_STAMP_KEY] = accounts.password_stamp(me)
     st.success("Password changed.")
 
 

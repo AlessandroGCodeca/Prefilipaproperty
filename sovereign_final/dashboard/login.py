@@ -62,7 +62,6 @@ RESUME_TTL_S = 60
 _tickets: dict[str, tuple[float, str]] = {}   # sha256 of a ticket → (expires, username)
 
 USER_KEY = "_user"                # st.session_state: {"username", "role"} with accounts
-PW_STAMP_KEY = "_pw_stamp"         # accounts.password_stamp() as this session began
 
 
 def _now() -> float:
@@ -252,8 +251,8 @@ def logout_button() -> None:
 
 def resume_session() -> None:
     """Before the page is drawn: who is logged in on this browser session.
-    Logs out a session idle too long, or whose account was disabled, removed
-    or given a new password (re-read on every run, so it takes effect at the next click), and
+    Logs out a session idle too long, or whose account was disabled or
+    removed (re-read on every run, so it takes effect at the next click), and
     logs back in a page reloaded with a resume ticket."""
     m = mode()
     st.session_state["_mode"] = m
@@ -271,10 +270,7 @@ def resume_session() -> None:
             from database import accounts
             user = current_user()
             account = accounts.get(user["username"]) if user else None
-            stamp = accounts.password_stamp(account["username"]) if account else ""
-            # A new password ends the sessions begun with the old one.
-            if (not account or account["disabled"]
-                    or st.session_state.setdefault(PW_STAMP_KEY, stamp) != stamp):
+            if not account or account["disabled"]:
                 log_out()
                 st.session_state["_mode"] = m
                 return
