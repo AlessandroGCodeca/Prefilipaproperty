@@ -31,7 +31,7 @@ from datetime import date
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from modules import cuzk_cz
-from modules.lv_screen import fold
+from modules.lv_screen import fold, says_cooperative
 
 NAHLIZENI_URL = "https://nahlizenidokn.cuzk.gov.cz/"
 _HINT = ("Paste the flat's výpis z LV (CzechPOINT or ČÚZK dálkový přístup) on its "
@@ -46,9 +46,7 @@ MAX_VYPIS_AGE_DAYS = int(os.getenv("CZ_LV_MAX_VYPIS_AGE_DAYS", "30") or 30)
 # družstvo" merely manages.
 _COOP_RE = re.compile(
     r"vlastnictvi\s*:?\s*druzstev|"
-    r"(?<!drive )(?<!puvodne )(?<!z )(?<!neni )(?<!ne )(?<!nikoliv )(?<!nikoli )"
-    r"(?<!byvaly )(?<!ulice )(?<!ulici )(?<!ul\. )(?<!ul\.)(?<!\w)druzstevn\w*(?!\w)"
-    r"(?!\s+ochoz)(?!\s*\d)|"
+    r"(?<!\w)(druzstevn\w*)(?!\w)(?!\s+ochoz)(?!\s*\d)|"      # denied: says_cooperative
     r"(?<!\w)clensk\w*\s+(?:prav|podil)\w*|podil\w*\s+v\s+(?:bytov\w*\s+)?druzstv")
 # The portals' own ownership field ("Vlastnictví: osobní"), which the
 # scrapers put first in the description, outranks the ad's free text — where
@@ -66,7 +64,7 @@ def is_cooperative(description: str) -> bool:
     m = _OWNERSHIP_RE.search(text)
     if m:
         return m.group(1).startswith("druzstev")
-    return bool(_COOP_RE.search(text))
+    return says_cooperative(text, _COOP_RE)
 
 
 def _ku_differs(stated: tuple[str, str] | None, card: str) -> bool:
@@ -86,12 +84,13 @@ def _ku_differs(stated: tuple[str, str] | None, card: str) -> bool:
 
 
 def check_text(lv_text: str, lv_number=None, cadastral_area: str = "",
-               building_lv=None) -> dict:
+               building_lv=None, added_at=None) -> dict:
     """The verdict on a pasted výpis z LV — modules/debt_bot._parse_lv with
     the Czech screen. A clean result needs part C to have been read whole: a
     text with no part C heading (page 1 of 2, or not a výpis at all), or one
     whose parts C–D hold an entry the screen does not know, is UNVERIFIED —
-    a blocking entry still REJECTs."""
+    a blocking entry still REJECTs. `added_at`: when the text was pasted — a
+    výpis whose date line is missing is at least that old."""
     from modules.debt_bot import _parse_lv
     from modules.lv_screen_cz import (
         screen_lv_cz, lv_number_in, unit_numbers, part_c_start, parts_c_d_whole,
@@ -140,6 +139,13 @@ def check_text(lv_text: str, lv_number=None, cadastral_area: str = "",
                 f"{label}: the výpis shows the register as of {as_of:%d.%m.%Y} — anything "
                 f"entered since (an exekuce, an insolvency) is not on it. Paste a výpis no "
                 f"older than {MAX_VYPIS_AGE_DAYS} days. {_HINT}")
+        if not as_of and added_at and (
+                date.today() - date.fromisoformat(str(added_at)[:10])).days > MAX_VYPIS_AGE_DAYS:
+            return _unverified(
+                f"{label}: the pasted text states no date ('stav evidovaný k datu') and was "
+                f"added on {date.fromisoformat(str(added_at)[:10]):%d.%m.%Y} — anything entered "
+                f"since isn't on it. Paste a výpis no older than {MAX_VYPIS_AGE_DAYS} days. "
+                f"{_HINT}")
         unknown = unrecognised_entries(lv_text)
         if unknown:
             return _unverified(
@@ -160,6 +166,8 @@ def check_text(lv_text: str, lv_number=None, cadastral_area: str = "",
     as_of = vypis_date(lv_text)
     if as_of:
         decision["detail"] += f" (výpis as of {as_of:%d.%m.%Y})"
+    elif decision["status"] == "PASS":
+        decision["detail"] += " (the pasted text states no date — check how old the výpis is)"
     decision["market"] = "cz"
     return decision
 
@@ -213,14 +221,15 @@ def check_building(row: dict) -> dict:
 
 def check_listing(row: dict) -> dict:
     """LV verdict for one Czech listing row (a get_pending_lv() row)."""
-    from database import get_lv_document, get_listing_description
+    from database import get_lv_document, get_lv_document_date, get_listing_description
     from modules.lv_screen_cz import owner_is_cooperative
     doc = get_lv_document(row["id"])
     coop = is_cooperative(get_listing_description(row["id"])) or \
         bool(doc and owner_is_cooperative(doc))
     if doc:
         result = check_text(doc, row.get("lv_number"), row.get("cadastral_area") or "",
-                            building_lv=row.get("plot_lv_number"))
+                            building_lv=row.get("plot_lv_number"),
+                            added_at=get_lv_document_date(row["id"]))
         if coop:
             return _unverified(
                 "Cooperative flat (družstevní byt): no LV of its own — the pasted LV is "

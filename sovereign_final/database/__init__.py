@@ -92,7 +92,8 @@ from database.title_deeds import (
     erase_owner_data,
     set_lv_status, reset_demo_rejections, set_lv_analysis, _LV_ROW_COLUMNS,
     get_pending_lv, get_lv_row, set_parcel_data, _ensure_lv_documents_table,
-    set_lv_document, get_lv_documents, get_lv_document, set_flat_lv, get_lv_todo,
+    set_lv_document, get_lv_documents, get_lv_document, get_lv_document_date,
+    set_flat_lv, get_lv_todo,
     queue_lv_check,
 )
 from database.deals import (
@@ -212,6 +213,7 @@ __all__ = [
     "set_lv_document",
     "get_lv_documents",
     "get_lv_document",
+    "get_lv_document_date",
     "set_flat_lv",
     "get_lv_todo",
     "queue_lv_check",
