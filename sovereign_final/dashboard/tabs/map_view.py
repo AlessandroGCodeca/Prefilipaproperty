@@ -282,7 +282,8 @@ def render(v) -> None:
                            horizontal=True, key="map_how",
                            help="On foot and by car: openrouteservice (ORS_API_KEY) or the "
                                 "public OSRM servers. Public transport needs "
-                                "GOOGLE_ROUTES_API_KEY.")
+                                "GOOGLE_ROUTES_API_KEY, and is for leaving at 08:00 on the "
+                                "next working day.")
         mode = next((m for m, label in travel.MODES.items() if label == how), None)
         with t2:
             max_min = st.slider("Within minutes", 5, 120, 30, step=5, key="map_min",
