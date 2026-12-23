@@ -537,8 +537,15 @@ def run_backup(day: date | None = None) -> str:
 
 
 def _pre_restore_path(suffix: str = ".db") -> str:
+    """A name not taken yet: two restores within a second must not write the
+    second's copy over the first's, which may be the one that matters."""
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d_%H%M%S")
-    return os.path.join(BACKUP_DIR, f"{PRE_RESTORE_PREFIX}{stamp}{suffix}")
+    path, n = os.path.join(BACKUP_DIR, f"{PRE_RESTORE_PREFIX}{stamp}"), 1
+    base = path
+    while any(os.path.exists(path + s) for s in (".db", DAMAGED_SUFFIX)):
+        n += 1
+        path = f"{base}-{n}"
+    return path + suffix
 
 
 def save_live_copy() -> str | None:

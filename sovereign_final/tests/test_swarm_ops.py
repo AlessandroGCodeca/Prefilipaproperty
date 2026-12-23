@@ -93,6 +93,20 @@ def test_a_live_database_with_an_unreadable_table_is_kept_as_damaged(live):
     assert saved.endswith(backup.DAMAGED_SUFFIX) and backup.integrity_problem(saved)
 
 
+def test_two_restores_in_a_second_keep_both_copies(live, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, 10, tzinfo=tz)
+    monkeypatch.setattr(backup, "datetime", Clock)
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    db.upsert_listing(make_listing("later"))
+    first, second = backup.restore_database(path), backup.restore_database(path)
+    assert first != second and backup.integrity_problem(first) is None
+    backup.restore_database(first)
+    assert _ids() == {"kept", "later"}
+
+
 def test_a_backup_is_restored_where_the_live_file_is_missing(live):
     path, _ = backup.backup_database(date(2026, 12, 1))
     for f in live.parent.iterdir():
