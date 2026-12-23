@@ -31,6 +31,15 @@ _IRREGULAR = {
     "vajnory":   ("vajnoroch",),
     "piešťany":  ("piešťanoch",),
     "topoľčany": ("topoľčanoch",),
+    "prievidza": ("prievidzi",),
+    "sereď":     ("seredi",),
+    "svidník":   ("svidníku",),
+    "poltár":    ("poltári",),
+    "vrútky":    ("vrútkach",),
+    "nováky":    ("novákoch",),
+    "vráble":    ("vrábľoch",),
+    "krompachy": ("krompachoch",),
+    "turčianske": ("turčianskych",),  # Teplice, a plural
 }
 
 

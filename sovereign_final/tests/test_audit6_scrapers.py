@@ -86,7 +86,7 @@ def test_a_rental_takes_the_city_its_title_names(title, text, location, want):
 @pytest.mark.parametrize("title,location", [
     ("Prenájom 2-izbového bytu, 10 min od Bratislava Vajnory", "Bernolákovo 900 27"),
     ("Prenájom 2i bytu pre pracujúcich v Bratislave", "Bernolákovo 900 27"),
-    ("Prenájom 2-izbového bytu, Martin Novák", "Vrútky 038 61"),
+    ("Prenájom 2-izbového bytu, Martin Novák", "Sučany 038 52"),
     ("Prenájom 2-izb. bytu - Lužianky, 5 km od Nitra", "Lužianky 951 41"),
 ])
 def test_a_village_rental_takes_no_town_its_title_only_refers_to(title, location):
