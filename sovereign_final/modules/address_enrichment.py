@@ -22,6 +22,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from database import get_unnormalized_addresses, update_address
+from modules import llm_enrichment
 from modules.llm_enrichment import (address_request, ask_json_many, is_enabled,
                                     normalize_address)
 
@@ -65,6 +66,8 @@ def run_address_enrichment(limit: int = 200, progress_callback=None,
         return 0
 
     log.info(f"🗺️  Normalizing {len(pending)} addresses via Claude...")
+    llm_enrichment.reset_errors()
+    answered = 0
     batched = None
     if batch:
         asks = [address_request(r["address_raw"], r.get("market") or "sk") for r in pending]
@@ -83,7 +86,11 @@ def run_address_enrichment(limit: int = 200, progress_callback=None,
                     else normalize_address(row["address_raw"], market=row_market))
         if norm is None:
             # Transient failure — leave addr_normalized=0 to retry; `limit` caps cost.
+            if batched is None and llm_enrichment.outage():
+                log.warning(f"  ⚠️ stopped after {i} of {len(pending)}: {llm_enrichment.outage()}")
+                break
             continue
+        answered += 1
 
         district = _compose_district(norm)
         try:
@@ -96,6 +103,10 @@ def run_address_enrichment(limit: int = 200, progress_callback=None,
         if i % 20 == 0 or i == len(pending):
             log.info(f"  progress {i}/{len(pending)} (resolved: {fixed})")
 
+    if batch:
+        # The daily run's step shows as failed, not "✅ 0". The dashboard's
+        # buttons go on to their next step (scoring) without Claude.
+        llm_enrichment.check_answered(len(pending), answered)
     log.info(f"✅ Address normalization done. {fixed} districts resolved.")
     return fixed
 
