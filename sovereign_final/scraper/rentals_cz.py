@@ -39,7 +39,7 @@ from scraper._http import get, make_session
 from scraper.cz_common import (
     warmup_url,
     MARKET, CURRENCY, PortalBlocked, require_robots, robots_allows,
-    area_cz, rooms_cz, place_from_text, fold,
+    area_cz, rooms_cz, place_from_text, fold, is_abroad,
 )
 
 log = logging.getLogger(__name__)
@@ -154,6 +154,8 @@ def build_rental(source: str, url: str, title: str, text: str, location: str = "
     district = district or place_from_text(f"{title} {text}")
     if not district:
         return None                      # a comp with no place is no comp
+    if is_abroad(title, district):
+        return None                      # a let in Spain says nothing of the seller's town
     now = now or datetime.now(timezone.utc).isoformat()
     return {
         "id": hashlib.md5(url.encode(), usedforsecurity=False).hexdigest(), "source": source, "url": url,

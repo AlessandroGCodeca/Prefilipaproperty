@@ -52,7 +52,7 @@ from scraper._http import get, make_session
 from scraper.cz_common import (
     warmup_url,
     PortalBlocked, require_robots, robots_allows, listing_record, sale_price, rooms_cz, layout_cz,
-    area_cz, energy_cz, is_excluded_cz, cleanup, fold,
+    area_cz, energy_cz, is_excluded_cz, is_abroad, cleanup, fold,
 )
 from scraper.geo import pin_from_item
 
@@ -160,6 +160,8 @@ def listing_from_estate(item: dict, now: str | None = None) -> dict | None:
     if is_excluded_cz(title):
         return None
     district, address = _locality(item)
+    if is_abroad(title, address):
+        return None
     size = area_cz(title)
     price = _price(item)
     price = sale_price([price], size, district) if price else 0.0
