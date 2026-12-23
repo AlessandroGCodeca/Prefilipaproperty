@@ -46,7 +46,7 @@ from scraper._http import get, make_session
 from scraper.cz_common import (
     warmup_url,
     PortalBlocked, require_robots, robots_allows, listing_record, sale_price, rooms_cz,
-    area_cz, energy_cz, is_excluded_cz, cleanup, fold, czk_amounts, place_from_text,
+    area_cz, energy_cz, is_excluded_cz, is_abroad, cleanup, fold, czk_amounts, place_from_text,
 )
 from scraper.geo import pin_from_meta
 
@@ -74,11 +74,21 @@ def _text(el) -> str:
 
 def split_place(info: str) -> tuple[str, str]:
     """(district, address) from "Univerzitní, Praha 10 - Malešice": the
-    part after the street is the district; an "okres …" part is dropped."""
+    part after the street is the district. The okres a card states stays with
+    it ("Říčany, okres Praha-východ"): most towns are known only by their
+    okres, and several share a name with an okres town. Only the okres's own
+    town goes without ("Ostrava - Poruba", "Písek")."""
+    from engine.regional_prices_cz import okres_for_district
     parts = [p.strip() for p in (info or "").split(",") if p.strip()]
-    parts = [p for p in parts if not fold(p).startswith("okres")] or parts
-    district = parts[-1] if parts else ""
-    return _PSC_RE.sub("", district).strip(" -"), info.strip()
+    stated = [p for p in parts if fold(p).startswith("okres")]
+    parts = [p for p in parts if p not in stated] or parts
+    district = _PSC_RE.sub("", parts[-1] if parts else "").strip(" -")
+    okres = okres_for_district(stated[-1]) if stated else None
+    if okres:
+        town = re.split(r"\s+[-–]\s+|\s+\d", district)[0]
+        if fold(town) != fold(re.sub("-město$", "", okres)):
+            district = f"{district}, okres {okres}"
+    return district, info.strip()
 
 
 def listing_from_card(card, now: str | None = None) -> dict | None:
@@ -100,6 +110,8 @@ def listing_from_card(card, now: str | None = None) -> dict | None:
     district, address = split_place(_text(card.select_one(".c-products__info")))
     if not district:
         district = place_from_text(title)
+    if is_abroad(title, address):
+        return None
     size = area_cz(title)
     price_el = card.select_one(".c-products__price strong") or card.select_one(".c-products__price")
     price = sale_price(_text(price_el), size, district)
@@ -183,7 +195,32 @@ def apply_detail(listing: dict, html: str) -> None:
         listing["lat"], listing["lng"] = pin
 
 
+def restore_okres() -> int:
+    """Give the rows stored while split_place dropped the okres the district
+    it reads now, from the address they keep, and drop the scores worked out
+    without it. A district changed since by anything else is left alone.
+    Returns the number of rows corrected."""
+    import database
+    n = 0
+    conn = database.get_conn()
+    try:
+        for r in conn.execute("SELECT id, district, address_raw FROM listings "
+                              "WHERE source=? AND address_raw LIKE '%okres%'", (SOURCE,)).fetchall():
+            district = split_place(r["address_raw"])[0]
+            if ", okres " in district and r["district"] == district.rsplit(", okres ", 1)[0]:
+                conn.execute("UPDATE listings SET district=? WHERE id=?", (district, r["id"]))
+                database._drop_cashflow_score(conn, r["id"])
+                n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    if n:
+        log.info(f"  iDNES: the okres put back on {n} stored listings")
+    return n
+
+
 def run(max_pages: int = 10) -> int:
+    restore_okres()
     require_robots(page_url(2))
     log.info(f"🔍 Reality.iDNES.cz ({max_pages} pages)...")
     session = make_session(warmup_url(BASE))

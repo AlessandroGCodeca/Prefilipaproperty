@@ -567,8 +567,8 @@ def stored() -> dict:
 
 def _year() -> int:
     try:
-        from config import TAX_YEAR
-        return int(TAX_YEAR)
+        from config import tax_year
+        return tax_year()
     except Exception:
         from datetime import date
         return date.today().year
@@ -695,7 +695,7 @@ def _town(name_words: str, district: str, text: str, data: dict,
 
 def coefficients(district: str, year: int | None = None) -> tuple[float, float, str]:
     """(size coefficient, local coefficient, where they come from) for a flat
-    in `district` in tax year `year` (default config.TAX_YEAR)."""
+    in `district` in tax year `year` (default config.tax_year())."""
     data = stored()
     token = data.setdefault("_token", object()) if data.get("places") else None
     return _coefficients(district or "", year or _year(), token)

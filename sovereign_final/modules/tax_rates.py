@@ -61,6 +61,7 @@ STATUS_LABEL = {
 }
 WORKERS = 16                    # sites read at a time (each town its own site)
 RECHECK_DAYS = 30               # a village is read again after this long
+RECHECK_UNREACHED_DAYS = 1      # ... or this, when its site gave no connection
 VILLAGE_TIME_BUDGET_S = 25 * 60 # per click: the villages due, as many as fit
 
 
@@ -114,6 +115,7 @@ class Outcome:
     candidate: scr.Reading | None = None        # what a review would accept
     store: list[tuple[int, float, scr.Reading]] = field(default_factory=list)
     detail: dict = field(default_factory=dict)
+    unreached: bool = False                     # no server answered: the site's fault or ours
 
 
 def _stored_rate(town: str, year: int) -> float | None:
@@ -145,7 +147,8 @@ def assess(town: scr.Town, res: scr.TownResult, year: int | None = None) -> Outc
             return Outcome(town.name, "blocked",
                            f"{res.blocked[:1].upper()}{res.blocked[1:]}. Open the town's site in "
                            f"your browser, save its VZN o miestnych daniach as PDF and upload it "
-                           f"here.", detail=detail)
+                           f"here.", detail=detail,
+                           unreached=res.blocked == scr.NO_CONNECTION and not res.answered)
         why = ""
         unreadable = [p for p in res.problems if "scanned" in p or "Word (.doc)" in p]
         if unreadable:
@@ -266,11 +269,41 @@ def assess(town: scr.Town, res: scr.TownResult, year: int | None = None) -> Outc
 
 
 # ── Storing ───────────────────────────────────────────────────────────────────
+_scrubbed: set = set()          # the databases _forget_key went through
+
+
 def _conn():
     import database
     conn = database.get_conn()
     conn.executescript(_SCHEMA)
+    db = (database.SQLITE_PATH, database.get_conn)
+    if db not in _scrubbed:
+        _forget_key(conn)
+        _scrubbed.add(db)
     return conn
+
+
+def _forget_key(conn) -> None:
+    """Put a page's own address back where an earlier version stored the
+    ScraperAPI one it was read through, which carries your key."""
+    from scraper._http import without_key
+
+    def clean(v):
+        if isinstance(v, str):
+            return without_key(v)
+        if isinstance(v, list):
+            return [clean(x) for x in v]
+        return {k: clean(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+    conn.create_function("without_key", 1, without_key)
+    for table in ("property_tax_rates", "property_tax_checks"):
+        conn.execute(f"UPDATE {table} SET source_url=without_key(source_url) "
+                     "WHERE source_url LIKE '%api_key=%'")
+    for town, detail in conn.execute("SELECT town, detail FROM property_tax_checks "
+                                     "WHERE detail LIKE '%api_key=%'").fetchall():
+        conn.execute("UPDATE property_tax_checks SET detail=? WHERE town=?",
+                     (json.dumps(clean(json.loads(detail)), ensure_ascii=False), town))
+    conn.commit()
 
 
 def _schema() -> str:
@@ -298,8 +331,22 @@ def _save_rate(conn, name: str, tax_year: int, rate: float, url: str, document: 
           _now()))
 
 
+_LAST_TRY = " Last try: "
+
+
 def _save_check(conn, o: Outcome) -> None:
     c = o.candidate
+    if o.status == "blocked":
+        # A refusal today says nothing about the reading waiting for your
+        # decision: that stays, with what accept() needs.
+        old = conn.execute("SELECT message FROM property_tax_checks WHERE town=? "
+                           "AND status='review' AND rates IS NOT NULL",
+                           (tax.town_key(o.town),)).fetchone()
+        if old:
+            conn.execute("UPDATE property_tax_checks SET message=?, checked_at=? WHERE town=?",
+                         ((old[0] or "").split(_LAST_TRY)[0] + _LAST_TRY + o.message, _now(),
+                          tax.town_key(o.town)))
+            return
     conn.execute("""
         INSERT OR REPLACE INTO property_tax_checks
             (town, name, status, message, rates, tax_year, source_url, document, excerpt,
@@ -424,6 +471,18 @@ def _last_checked() -> dict[str, str]:
         conn.close()
 
 
+def _unreached() -> set[str]:
+    """The towns whose last check got no connection to their site."""
+    text = scr.NO_CONNECTION
+    conn = _conn()
+    try:
+        return {r[0] for r in conn.execute(
+            "SELECT name FROM property_tax_checks WHERE status='blocked' AND message LIKE ?",
+            (f"{text[:1].upper()}{text[1:]}%",))}
+    finally:
+        conn.close()
+
+
 def add_town(name: str, start_url: str) -> str | None:
     """Add a town and the page its search starts from (its tax page or list
     of ordinances). Returns why not, or None."""
@@ -470,10 +529,14 @@ def update(progress=None, year: int | None = None, only: list[str] | None = None
     when due — never read, or last read RECHECK_DAYS ago — as many as fit in
     `time_budget_s`, the never-read first; the rest wait for the next click
     (`full`: all of them now). A village's site is read more briefly: at
-    most 14 pages and documents, stopping at the first dated rate.
+    most 14 pages and documents, stopping at the first dated rate. One whose
+    site gave no connection is due again after RECHECK_UNREACHED_DAYS.
+
+    When this computer turns out to have no internet connection the run stops
+    ("offline"), and the towns it couldn't reach keep what is on file.
 
     Returns {"outcomes": [Outcome], "counts": {status: n}, "requeued": n,
-             "left": municipalities still due}."""
+             "left": municipalities still due, "offline": bool}."""
     import time as _time
     import requests
     from collections import deque
@@ -491,10 +554,14 @@ def update(progress=None, year: int | None = None, only: list[str] | None = None
         listed = _with_listings(villages)
         names = [n for n in all_towns if n not in village] + sorted(listed)
         checked = _last_checked()
-        cutoff = (datetime.now(timezone.utc).timestamp() - RECHECK_DAYS * 86400)
+        unreached = _unreached()
+        now = datetime.now(timezone.utc).timestamp()
+
+        def cutoff(n):
+            return now - 86400 * (RECHECK_UNREACHED_DAYS if n in unreached else RECHECK_DAYS)
         due = [n for n in villages if n not in listed and (
             full or n not in checked
-            or datetime.fromisoformat(checked[n]).timestamp() < cutoff)]
+            or datetime.fromisoformat(checked[n]).timestamp() < cutoff(n))]
         due.sort(key=lambda n: checked.get(n, ""))       # never read first, then the oldest
     due_set = set(due)
     total = len(names) + len(due)
@@ -517,7 +584,16 @@ def update(progress=None, year: int | None = None, only: list[str] | None = None
 
     pending = deque(names + due)
     stop_villages_at = _time.monotonic() + time_budget_s
-    started = set()
+    held: list[Outcome] = []        # unreached in a row: theirs, or our own connection?
+    offline = False
+
+    def keep_outcome(o: Outcome) -> None:
+        record(o)
+        outcomes.append(o)
+        log.info(f"  {STATUS_LABEL.get(o.status, o.status)} {o.town}: {o.message[:140]}")
+        if progress:
+            progress(len(outcomes), total, note=o.town)
+
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         running = set()
         while pending or running:
@@ -527,26 +603,43 @@ def update(progress=None, year: int | None = None, only: list[str] | None = None
                     pending.clear()                 # the rest wait for the next click
                     break
                 pending.popleft()
-                started.add(n)
                 running.add(ex.submit(one, n))
             if not running:
                 break
             done = next(as_completed(running))
             running.discard(done)
             o = done.result()
-            record(o)
-            outcomes.append(o)
-            log.info(f"  {STATUS_LABEL.get(o.status, o.status)} {o.town}: {o.message[:140]}")
-            if progress:
-                progress(len(outcomes), total, note=o.town)
+            if o.unreached:
+                held.append(o)
+                if offline or len(held) < WORKERS:
+                    continue
+                if not scr.online():
+                    offline = True
+                    pending.clear()             # what is running ends by itself
+                    continue
+                o = None
+            if not offline:
+                for h in held:
+                    keep_outcome(h)
+                held.clear()
+            if o:
+                keep_outcome(o)
+    if held and not offline and scr.online():
+        for h in held:
+            keep_outcome(h)
+    elif held:
+        offline = True
+        log.warning(f"Tax rates: no internet connection — {len(held)} towns not reached keep "
+                    f"what is on file")
     requeued = _changed()
     counts: dict[str, int] = {}
     for o in outcomes:
         counts[o.status] = counts.get(o.status, 0) + 1
+    done_now = {o.town for o in outcomes}
     order = {n: i for i, n in enumerate(names + due)}
     outcomes.sort(key=lambda o: order.get(o.town, 0))
     return {"outcomes": outcomes, "counts": counts, "requeued": requeued,
-            "left": len([n for n in due if n not in started])}
+            "left": len([n for n in due if n not in done_now]), "offline": offline}
 
 
 def _changed() -> int:
@@ -565,6 +658,9 @@ def summary_text(s: dict) -> str:
     """One line for the dashboard: what the run found and did."""
     c = s["counts"]
     total = sum(c.values())
+    if s.get("offline") and not total:
+        return ("no internet connection: no town could be read, and nothing on file was "
+                "changed. Click again once you are online.")
     changed = [o for o in s["outcomes"] if o.status in ("applied", "new", "upcoming")]
     parts = [f"{total} towns checked"]
     for key, word in (("confirmed", "confirmed"), ("applied", "updated"),
@@ -578,6 +674,9 @@ def summary_text(s: dict) -> str:
         line += " — " + "; ".join(f"{o.town}: {o.message.split(' (')[0]}" for o in changed[:6])
     if s.get("requeued"):
         line += f". {s['requeued']} listing(s) re-scored at the new rates"
+    if s.get("offline"):
+        line += (". The internet connection was lost part-way: the towns not reached keep what "
+                 "is on file — click again once you are online")
     if s.get("left"):
         line += (f". {s['left']:,} more municipalities are due — click again to read them "
                  f"(each is read at most once a month)")

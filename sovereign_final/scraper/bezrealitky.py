@@ -42,15 +42,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import DETAIL_REFRESH_DAYS
 from database import (
     upsert_listing, init_db, get_fresh_detail_urls, mark_details_enriched,
-    touch_listings,
+    touch_listings, deactivate_listings,
 )
 from scraper._http import get, make_session
 from scraper.cz_common import (
     warmup_url,
     PortalBlocked, require_robots, robots_allows, listing_record, sale_price, energy_cz,
-    is_excluded_cz, cleanup,
+    is_excluded_cz, is_abroad, cleanup,
 )
-from scraper.geo import pin_from_item
+from scraper.geo import as_pin, pin_from_item
 
 log = logging.getLogger(__name__)
 
@@ -198,9 +198,30 @@ def _place(advert: dict) -> tuple[str, str]:
     return district, address or str(advert.get("address") or "").strip()
 
 
+def _abroad(advert: dict, title: str, url: str) -> bool:
+    """Whether an advert's flat is outside Czechia: its place, title or URL
+    names another country, or its map pin lies in one while its town is no
+    Czech one (a Czech town with a pin elsewhere is a wrong pin)."""
+    slug = _SLUG_RE.search(url or "")
+    texts = [str(advert.get(k) or "") for k in ("city", "cityDistrict", "address", "country")]
+    if is_abroad(f"{title} | {slug.group(2) if slug else ''}", ", ".join(texts)):
+        return True
+    gps = advert.get("gps")
+    if not isinstance(gps, dict):
+        return False
+    lat, lng = _num(gps.get("lat")), _num(gps.get("lng"))
+    if not (lat and lng) or as_pin(lat, lng, "cz") or as_pin(lng, lat, "cz"):
+        return False                        # none, in Czechia, or a swapped pair
+    from engine import property_tax_cz, regional_prices_cz
+    city = texts[0] or texts[1]
+    return bool(city) and not (
+        property_tax_cz._municipality_hit(regional_prices_cz._words(city))
+        or regional_prices_cz.okres_for_district(city))
+
+
 def listing_from_advert(advert: dict, url: str, now: str | None = None) -> dict | None:
     """A listings row from a page's advert, or None when it is not a flat
-    for sale in crowns."""
+    in Czechia for sale in crowns."""
     if not isinstance(advert, dict) or advert.get("id") is None:
         return None
     estate = str(advert.get("estateType") or "BYT").upper()
@@ -217,7 +238,7 @@ def listing_from_advert(advert: dict, url: str, now: str | None = None) -> dict 
     district, address = _place(advert)
     title = str(advert.get("title") or "").strip() or " ".join(
         x for x in ("Prodej bytu", lay, f"{size:g} m²" if size else "", district) if x)
-    if is_excluded_cz(title, url):
+    if is_excluded_cz(title, url) or _abroad(advert, title, url):
         return None
     price = sale_price([_num(advert.get("price"))], size, district)
     floor = None
@@ -246,6 +267,18 @@ def listing_from_advert(advert: dict, url: str, now: str | None = None) -> dict 
                           now=now)
 
 
+def _retired() -> set[str]:
+    """The stored listings no longer active: their page, read again, was no
+    Czech flat for sale, or they had left the sitemap."""
+    import database
+    conn = database.get_conn()
+    try:
+        return {r["url"] for r in conn.execute(
+            "SELECT url FROM listings WHERE source=? AND is_active=0", (SOURCE,))}
+    finally:
+        conn.close()
+
+
 def run(max_pages: int = 10) -> int:
     require_robots(SITEMAP_INDEX)
     log.info(f"🔍 Bezrealitky.cz (sitemap, up to {max_pages * DETAILS_PER_PAGE} pages)...")
@@ -256,7 +289,10 @@ def run(max_pages: int = 10) -> int:
                             "its URL shape may have changed")
     fresh = get_fresh_detail_urls(SOURCE, max_age_days=DETAIL_REFRESH_DAYS)
     # In the sitemap = still published: keep every known one alive.
-    touched = touch_listings([u for _, u in urls])
+    # Not a retired one: a flat abroad stays published too. Reading its page
+    # as a listing again (below) is what brings one back.
+    gone = _retired()
+    touched = touch_listings([u for _, u in urls if u not in gone])
     todo = [(k, u) for k, u in urls if u not in fresh][:max_pages * DETAILS_PER_PAGE]
     total, enriched, statuses = 0, [], []
     for _key, url in todo:
@@ -271,8 +307,10 @@ def run(max_pages: int = 10) -> int:
         statuses.append(r.status_code)
         if r.status_code != 200:
             continue
-        listing = listing_from_advert(advert_from_html(r.text),
-                                      url, datetime.now(timezone.utc).isoformat())
+        advert = advert_from_html(r.text)
+        listing = listing_from_advert(advert, url, datetime.now(timezone.utc).isoformat())
+        if not listing and advert and str(advert.get("id")) == str(_key):
+            deactivate_listings([url])          # stored earlier: a flat abroad, or let since
         if listing:
             try:
                 upsert_listing(listing)

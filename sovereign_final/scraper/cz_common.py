@@ -359,6 +359,85 @@ def is_excluded_cz(*texts: str) -> bool:
     return False
 
 
+# ── A flat abroad ─────────────────────────────────────────────────────────────
+# Czech portals advertise flats in Bulgaria, Spain or Egypt beside the Czech
+# ones. Judged against a Czech town (on Bazoš the seller's own) such a flat
+# looks like a bargain. {country, folded: its locative}.
+_COUNTRIES = {
+    "albanie": "albanii", "bulharsko": "bulharsku", "chorvatsko": "chorvatsku",
+    "dominikanska republika": "dominikanske republice", "dubaj": "dubaji",
+    "egypt": "egypte", "francie": "francii", "gruzie": "gruzii",
+    "indonesie": "indonesii", "italie": "italii", "kapverdy": "kapverdach",
+    "kypr": "kypru", "madarsko": "madarsku", "malta": "malte", "maroko": "maroku",
+    "nemecko": "nemecku", "polsko": "polsku", "portugalsko": "portugalsku",
+    "rakousko": "rakousku", "recko": "recku", "rumunsko": "rumunsku",
+    "slovensko": "slovensku", "slovinsko": "slovinsku", "spanelsko": "spanelsku",
+    "spojene arabske emiraty": "spojenych arabskych emiratech",
+    "svycarsko": "svycarsku", "thajsko": "thajsku", "tunisko": "tunisku",
+    "turecko": "turecku",
+}
+# Also the names of Czech municipalities (Černá Hora near Blansko, Srbsko near
+# Beroun): abroad only beside a town of the country's.
+_COUNTRY_NAMESAKES = {
+    "cerna hora": ("budva", "becici", "bar", "kotor", "tivat", "herceg novi", "ulcinj",
+                   "petrovac", "sutomore", "podgorica"),
+    "srbsko": ("belehrad", "novi sad", "zlatibor"),
+}
+# Resorts an ad names without their country.
+_RESORTS = ("hurghada", "slunecne pobrezi", "sunny beach", "nesebar", "sveti vlas", "alanya",
+            "torrevieja", "costa blanca", "costa del sol", "tenerife")
+_IN_COUNTRY_RE = re.compile(
+    r"(?<!\w)(?:v|ve|na) (?:" + "|".join(_COUNTRIES.values()) + r")(?!\w)")
+# The country's own name, unless the words around it make it something else: a
+# view, a road or a border ("výhled na Slovensko", "hranice Rakousko", "kuchyň
+# z Itálie"), a region or a former state ("České Švýcarsko", "Česko-Slovensko",
+# "Rakousko-uherská vila").
+_COUNTRY_RE = re.compile(r"(?<!\w)(?:" + "|".join(_COUNTRIES) + r")(?!\w)(?! uher)")
+_NOT_THERE_BEFORE_RE = re.compile(
+    r"(?<!\w)(?:z|ze|do|od|u|na|pro|pres|za|k|ke|smer|hrani\w+|\d+ km|cesko|\w+ske|\w+skem|"
+    r"male|malem) $")
+
+
+def is_abroad(text: str = "", place: str = "") -> bool:
+    """True when a Czech listing's title or URL (`text`) or its place
+    ("Nesebar, Bulharsko") says the flat is in another country. Streets named
+    after one (Bulharská, Italská) don't count."""
+    parts = {_words(p) for p in re.split(r",|\s[-–]\s", place or "")}
+    if parts & _COUNTRIES.keys():
+        return True
+    words = _words(text)
+    both = f" {words} | {_words(place)} "
+    if any(f" {r} " in both for r in _RESORTS):
+        return True
+    if any(f" {c} " in both and any(f" {t} " in both for t in towns)
+           for c, towns in _COUNTRY_NAMESAKES.items()):
+        return True
+    return bool(_IN_COUNTRY_RE.search(words)) or any(
+        not _NOT_THERE_BEFORE_RE.search(words[:m.start()]) for m in _COUNTRY_RE.finditer(words))
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"[^\W_]+", fold(text)))
+
+
+def retire_abroad(source: str) -> int:
+    """Take `source`'s stored flats abroad, saved before is_abroad was asked,
+    out of the active listings (their data stays)."""
+    import database
+    conn = database.get_conn()
+    try:
+        gone = [r["url"] for r in conn.execute(
+            "SELECT url, title, district, address_raw FROM listings "
+            "WHERE source=? AND market=? AND is_active=1", (source, MARKET))
+            if is_abroad(r["title"], r["district"]) or is_abroad("", r["address_raw"])]
+    finally:
+        conn.close()
+    n = database.deactivate_listings(gone)
+    if n:
+        log.info(f"  {source}: {n} stored flats abroad retired")
+    return n
+
+
 # ── The record ────────────────────────────────────────────────────────────────
 def listing_id(source: str, key: str) -> str:
     """A stable id from the portal's own listing id — a slug in the URL can
@@ -393,8 +472,10 @@ def listing_record(source: str, key: str, url: str, *, title: str = "",
 
 
 def cleanup(source: str) -> None:
-    """The regional floor / ceiling pass the Slovak scrapers run, in Czechia's
-    terms (engine.regional_prices, market "cz")."""
+    """Retire stored flats abroad, then the regional floor / ceiling pass the
+    Slovak scrapers run, in Czechia's terms (engine.regional_prices, market
+    "cz")."""
+    retire_abroad(source)
     from engine.regional_prices import zero_above_regional_ceiling, zero_below_regional_floor
     zero_below_regional_floor(source, market=MARKET)
     zero_above_regional_ceiling(source, market=MARKET)

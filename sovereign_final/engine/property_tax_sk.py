@@ -332,8 +332,8 @@ def _stored_rate(town: str, year: int, in_table: bool) -> tuple[float, str] | No
 
 def _year() -> int:
     try:
-        from config import TAX_YEAR
-        return int(TAX_YEAR)
+        from config import tax_year
+        return tax_year()
     except Exception:
         from datetime import date
         return date.today().year
@@ -408,7 +408,7 @@ SOURCE = {
 
 def rate_source(district: str, year: int | None = None) -> tuple[float, str]:
     """(€/m² a year for a flat in `district` in tax year `year` — default
-    config.TAX_YEAR —, what the rate is). A Bratislava city part is matched
+    config.tax_year() —, what the rate is). A Bratislava city part is matched
     as engine.regional_prices matches it: with "Bratislava" named, or alone
     when it is unambiguous ("Petržalka", not "Staré Mesto", which Košice also
     has). A stored rate read from a town's site comes before the table where

@@ -283,10 +283,10 @@ def _config_in_subprocess(env_over: dict) -> list:
 
 
 def test_blank_numeric_settings_get_their_defaults():
-    from datetime import date
     # Blank keys are present, so a developer's own .env cannot fill them.
+    # TAX_YEAR 0: the calendar year, worked out when asked (config.tax_year).
     blank = _config_in_subprocess({k: "" for k in _NUMERIC_KEYS})
-    assert blank[:9] == [0, date.today().year, 1200.0, 0.01, 0.70, 0.0, 15000, 24.290, 14]
+    assert blank[:9] == [0, 0, 1200.0, 0.01, 0.70, 0.0, 15000, 24.290, 14]
     explicit = _config_in_subprocess({**{k: "" for k in _NUMERIC_KEYS},
                                       "SRO_ANNUAL_RUNNING_COST": "1200",
                                       "SRO_RATE_PREMIUM_PP": "0.01"})

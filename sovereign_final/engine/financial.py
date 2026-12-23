@@ -19,14 +19,14 @@ from __future__ import annotations
 import math
 import re
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import (
     MORTGAGE_RATE_PA, LOAN_TERM_YEARS, LTV_RATIO,
-    tax_rules, TAX_YEAR,
+    tax_rules, tax_year as current_tax_year,
     VACANCY_RATE, OWNER_RESERVE_RATE, PROPERTY_MGMT_RATE,
     ACQUISITION_COST_RATE,
     HOA_SMALL, HOA_MEDIUM, HOA_LARGE, HOA_PREMIUM,
@@ -148,7 +148,7 @@ class FinancialResult:
 
     rooms:                  int | None = None
     rent_key:               str   = ""      # RENT_PER_M2 / kraj key the rent came from
-    tax_year:               int   = TAX_YEAR  # the tax table the taxes came from
+    tax_year:               int   = field(default_factory=current_tax_year)  # the tax table the taxes came from
     market:                 str   = "sk"
     currency:               str   = "EUR"     # every amount above is in it
 

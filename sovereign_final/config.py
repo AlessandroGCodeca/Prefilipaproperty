@@ -144,7 +144,7 @@ EXIT_COST_RATE         = 0.035
 # ── Tax rules by tax year ─────────────────────────────────────────────────────
 # Every tax figure the engine uses, one table per tax year, each with where it
 # came from and when it was last checked. engine.financial scores a listing
-# with tax_rules(TAX_YEAR) and stores the year it used, so a score worked out
+# with tax_rules() and stores the year it used, so a score worked out
 # under last year's table is redone once this year's is added (database.
 # requeue_scores_from_older_model). A year with no table of its own falls back
 # to the latest earlier one and the dashboard says so — that is the January
@@ -222,14 +222,22 @@ TAX_YEAR_RULES = {
 }
 # The tax year scoring uses. Defaults to the calendar year; set TAX_YEAR in .env
 # to model another year (e.g. next year's, once its table is added above).
-TAX_YEAR = _env_int("TAX_YEAR", 0) or date.today().year
+# 0 = the calendar year: ask tax_year(), never this name.
+TAX_YEAR = _env_int("TAX_YEAR", 0)
+
+
+def tax_year() -> int:
+    """The tax year in use now. Worked out on each call: the dashboard and the
+    scheduler run for weeks, and one started in December must charge the new
+    year's rates from 1 January without a restart."""
+    return int(TAX_YEAR) or date.today().year
 
 
 def tax_rules(year: int | None = None) -> dict:
-    """The tax table for `year` (default TAX_YEAR): that year's own, or the
+    """The tax table for `year` (default tax_year()): that year's own, or the
     latest earlier one. Carries "year" (the table used), "requested" and
     "stale" (True when the requested year has no table of its own)."""
-    requested = int(year or TAX_YEAR)
+    requested = int(year or tax_year())
     known = sorted(TAX_YEAR_RULES)
     usable = [y for y in known if y <= requested] or known[:1]
     used = usable[-1]

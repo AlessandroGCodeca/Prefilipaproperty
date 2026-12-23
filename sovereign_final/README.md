@@ -212,7 +212,7 @@ before; Czechia is added next to it.
 
 | What | Source | State |
 |---|---|---|
-| Listings | Bezrealitky.cz (website sitemap + listing pages; never api.bezrealitky.cz, which robots.txt closes), Reality.iDNES.cz, Bazoš (reality.bazos.cz) | read when robots.txt allows; each fails soft |
+| Listings | Bezrealitky.cz (website sitemap + listing pages; never api.bezrealitky.cz, which robots.txt closes), Reality.iDNES.cz, Bazoš (reality.bazos.cz) | read when robots.txt allows; each fails soft; a flat abroad they advertise is left out |
 | Listings | **Sreality.cz — left out**: its robots.txt gives every crawler but the named search engines `Disallow: /` | parser kept (`scraper/sreality.py`); 🔗 TEST CZ SITES re-checks |
 | Rentals (comps) | Bazoš `/pronajmu/byt/`, Bezrealitky rental pages | `scraper/rentals_cz.py` → `engine/rent_comps_cz.py` |
 | Rent baseline | Deloitte Rent Index Q2 2026 — asking rents of flats that let, as on the portals (the measure MF's official rent map uses), not contract rents: Praha 462 and Praha 1–10 (442–493), Brno 390, Hradec Králové 318, Pardubice 314, Plzeň 301, Olomouc 296, Liberec 289, Zlín 287, České Budějovice 283, Jihlava 257, Ostrava 254, Karlovy Vary 246, Ústí nad Labem 221 Kč/m² | other towns: live comps only, or not scored |
@@ -840,7 +840,9 @@ what it reads, page by page.
 site's menu to its ordinances, the property-tax ordinance first, and stops at
 the first dated rate. A municipality any listing is in is read on every click;
 the others at most once a month, as many as fit in 25 minutes a click (the
-never-read first) — the summary says how many are still due. Several
+never-read first) — the summary says how many are still due. One whose site
+gave no connection is due again after a day, and with no internet connection
+at all the update stops and leaves what is on file. Several
 municipalities share a name (four Porúbkas): such a one is charged its rate
 only when the listing names its district too. The first click, from a data
 centre in November 2026, read 487 municipalities: 83 villages gained their own
@@ -876,7 +878,8 @@ coefficient follows its population (`engine/property_tax_cz_data.json`).
 - every valid ordinance on the coefficients from the Sbírka právních předpisů
   územních samosprávných celků (sbirkapp.gov.cz), where every municipal
   ordinance since 2021 is published — each read once, since a published
-  ordinance never changes;
+  ordinance never changes (one that couldn't be downloaded is tried again on
+  the next update);
 - the municipality behind each ordinance's publisher (by IČO, from ARES).
 
 It combines them as the act says: an ordinance counts for a tax year only if
