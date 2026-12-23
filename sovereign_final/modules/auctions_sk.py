@@ -147,7 +147,7 @@ def refresh(days_ahead: int = 42, window_days: int = 7, max_details: int = 40,
         start = end + timedelta(days=1)
         time.sleep(PAUSE_S)
     details = 0
-    for act_id in auctions_without_detail(max_details):
+    for act_id in auctions_without_detail(max_details, today=today):
         try:
             got = parse_detail(_get(DETAIL, params={"actId": act_id}, get=get).text)
         except Exception as e:

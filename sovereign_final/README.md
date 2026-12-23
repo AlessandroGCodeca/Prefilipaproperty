@@ -212,12 +212,12 @@ before; Czechia is added next to it.
 
 | What | Source | State |
 |---|---|---|
-| Listings | Bezrealitky.cz (website sitemap + listing pages; never api.bezrealitky.cz, which robots.txt closes), Reality.iDNES.cz, Bazoš (reality.bazos.cz) | read when robots.txt allows; each fails soft |
+| Listings | Bezrealitky.cz (website sitemap + listing pages; never api.bezrealitky.cz, which robots.txt closes), Reality.iDNES.cz, Bazoš (reality.bazos.cz) | read when robots.txt allows; each fails soft; a flat abroad they advertise is left out |
 | Listings | **Sreality.cz — left out**: its robots.txt gives every crawler but the named search engines `Disallow: /` | parser kept (`scraper/sreality.py`); 🔗 TEST CZ SITES re-checks |
 | Rentals (comps) | Bazoš `/pronajmu/byt/`, Bezrealitky rental pages | `scraper/rentals_cz.py` → `engine/rent_comps_cz.py` |
 | Rent baseline | Deloitte Rent Index Q2 2026 — asking rents of flats that let, as on the portals (the measure MF's official rent map uses), not contract rents: Praha 462 and Praha 1–10 (442–493), Brno 390, Hradec Králové 318, Pardubice 314, Plzeň 301, Olomouc 296, Liberec 289, Zlín 287, České Budějovice 283, Jihlava 257, Ostrava 254, Karlovy Vary 246, Ústí nad Labem 221 Kč/m² | other towns: live comps only, or not scored |
 | Sale-price benchmark | ČSÚ open dataset **CEN0402** (Průměrné kupní ceny nemovitostí – data ČÚZK): the average purchase price per m² of flats in 2025 for all 14 kraje and 76 okresy, from the cadastre's record of each transfer with a stated price — e.g. Praha 131 520, Brno-město 99 713, Plzeň-město 73 399, Sokolov 33 203 Kč/m². Prague's and Brno's districts take their city's figure × how their listings' asking prices compare with the whole city's (`engine/price_comps_cz.py`, 8+ listings in the district, 30+ in the city); until then the city's figure, which the card says | `engine/cz_regional_prices.csv`, rebuilt by `dev/build_cz_regional_prices.py`; `data/cz_regional_prices.csv` overrides rows |
-| Title deed (LV) | the flat's **výpis z LV, pasted on its card** (or, once rejected, in the REJECTED tab), screened with Czech vocabulary — PASS / REJECTED / UNVERIFIED as in Slovakia. PASS needs part C in the text and the výpis to run on to part E (so a page cut off inside C or D can't pass), the flat's unit in part B, every entry of parts C–D to be one the screen knows, the LV number and k.ú. to match the card's, and a výpis no older than `CZ_LV_MAX_VYPIS_AGE_DAYS` (30 days, read from its "stav evidovaný k datu" line); the building's own LV (the number the card shows for the plot, with no units) is never taken as the flat's; a cooperative flat (its ad, or a družstvo owning it in part A) is never PASS | ČÚZK's free services give no LV contents to a program; nahlížení is CAPTCHA-guarded |
+| Title deed (LV) | the flat's **výpis z LV, pasted on its card** (or, once rejected, in the REJECTED tab), screened with Czech vocabulary — PASS / REJECTED / UNVERIFIED as in Slovakia. PASS needs part C in the text and the výpis to run on to part E (so a page cut off inside C or D can't pass), the flat's unit in part B, every entry of parts C–D to be one the screen knows, the LV number and k.ú. to match the card's, and a výpis no older than `CZ_LV_MAX_VYPIS_AGE_DAYS` (30 days, read from its "stav evidovaný k datu" line, or counted from the day it was pasted when that line is missing); the building's own LV (the number the card shows for the plot, with no units) is never taken as the flat's; a cooperative flat (its ad, or a družstvo owning it in part A) is never PASS | ČÚZK's free services give no LV contents to a program; nahlížení is CAPTCHA-guarded |
 | Cadastre lookups | ČÚZK API KN (free key: `CZ_CUZK_API_KEY`) + RÚIAN address points: the building under the pin, its LV and pending proceedings | never PASS on its own |
 | Flood | ÚÚR national map, VÚV T. G. M. Q100 flood areas (indicative) | `modules/risk_data_cz.py` |
 | Noise | OpenStreetMap proxy + 2022 strategic noise map of main roads (MZ ČR) | ≥65 dB flags the flat |
@@ -369,7 +369,7 @@ The sixteen tabs sit in three groups (one row of them overflowed at 1440 px):
 |-----|-------------|
 | TRIAGE TABLE | Flat, sortable view of every scored listing — grade, price, **max offer** (🟡/🟢), ask vs max offer, below-market %, rent, surplus, **+2 pp stress**, gross yield, cap rate, **IRR**, **days tracked** (since the first scrape — not the portal's posting date), **price change**, **portals**, deal stage, vibe, LV status, **⛔ cash-flow negative**. Grade, Title, Price and Surplus stay pinned on the left; **Hide columns** hides any other, and **⬇️ CSV** downloads every row and column of the filtered table (opens in Excel) |
 | ACTIVE SNAG LIST | 🟢🟡 deal cards, 25 a page per class, each built when you open it (⚪ WHITE listings are one table, not cards): cost breakdown (the s.r.o.'s own loan and running cost), financing stress (+2 pp, 70% LTV), location risk with sources, price history, other portals' copies, deal stage, vibe notes, **PDF memo**, **📑 offer sheet** (one page for the viewing: your max offer, the flats like it listed now, time on the market and price cuts), **Why grade A?** (the grade's parts and their points), LV status with the date of the check, flat-LV verify and **📜 Read part C** (the deed's encumbrances, marked: blocks, flagged, bank lien, no rule for it); a ⛔ CASH-FLOW NEGATIVE badge and a ⚠ rent-fallback warning where they apply |
-| MAP | Every listing with coordinates, coloured by class or by monthly cash flow (faded = area-level geocode). **Group nearby pins** draws neighbours as one circle with their count; **Near** narrows the map to the listings within 1–50 km of a point — an address, or coordinates as `48.1486, 17.1077`. With a point set, **Distance** switches from a straight line to **travel time on foot or by car** (openrouteservice with `ORS_API_KEY`, else the public OSRM servers — free, for light use; every answer is kept) or **by public transport** (`GOOGLE_ROUTES_API_KEY`), with a minutes limit |
+| MAP | Every listing with coordinates, coloured by class or by monthly cash flow (faded = area-level geocode). **Group nearby pins** draws neighbours as one circle with their count; **Near** narrows the map to the listings within 1–50 km of a point — an address, or coordinates as `48.1486, 17.1077`. With a point set, **Distance** switches from a straight line to **travel time on foot or by car** (openrouteservice with `ORS_API_KEY`, else the public OSRM servers — free, for light use; every answer is kept) or **by public transport** (`GOOGLE_ROUTES_API_KEY`; leaving at 08:00 on the next working day), with a minutes limit |
 | WHAT-IF / TAX | The tax toggle calculator: any listing (or a custom one) re-run with your own price, rate, LTV, term, rent, hold period, growth and exit costs, and the s.r.o.'s loan premium, LTV and running cost — personal vs s.r.o. side by side, rate-shock table, IRR, max offer. **🏦 Compare mortgage offers**: two or three banks' offers (rate, years fixed, the rate you expect after, term, LTV, fees) worked through the hold with the payment recomputed when each fixation ends |
 | COMPARE | Two to four listings side by side, one column each: price and price per m², the regional median, rent and yield, the surplus under both structures and the better one, IRR, the title deed, location and risk flags, days tracked, price change |
 | DEAL PIPELINE | Board of the deals you're working: WATCHING → VIEWING → OFFER → NEGOTIATING → DUE DILIGENCE → NOTARY → CLOSED / PASSED, with a timeline per deal. For the deal picked: a **due-diligence checklist** (twelve checks from the viewing to the meter readings), its **documents** (LV, the správca's confirmation, energy certificate, bank offer, contract — kept in the database and so in the backup), **🔍 seller checks** (the owners named in the deed; a company checked in ARES — Czechia, with its insolvency flag — or the register of financial statements — Slovakia; links to the insolvency and execution registers for a person), **🏢 building facts** (construction, year, insulated, heating, the real monthly fee — which replaces the estimate in the score) and the **letter to the správca / SVJ** asking for the confirmation of no arrears, the repair fund, the building's loans and planned works |
@@ -473,6 +473,8 @@ and a portal button's) records how many listings its portal returned
 (`portal_runs`), and a portal with none, or a failure, on its last 2 runs gets
 a ⚠ warning above the tabs until it returns listings again. 🧹 CLEAN STALE
 leaves such a portal's listings alone too.
+Time in which a portal wasn't read (blocked, or the computer off) doesn't
+count: of the time between two good runs, at most 7 days do.
 A nehnutelnosti listing is deactivated sooner, the moment any read of its page
 finds a grid of similar listings where the listing was — that is what a
 removed listing's URL serves.
@@ -486,7 +488,8 @@ buttons in sidebar to run manually anytime.
 
 A run **succeeds** when at least one portal was read. When all three scrapers
 fail (blocked, offline) the run is not counted as done: it is retried an hour
-later, up to three times that day, and the dashboard says so — in red at the
+later, up to three times that day (without internet, every ten minutes until
+it is back, and not counted among the three), and the dashboard says so — in red at the
 top of the page, and on the status line under PIPELINE in the sidebar, which
 always shows when the last full run (scheduled or ▶ RUN EVERYTHING) finished,
 what it found, and which steps failed. The details are in
@@ -528,7 +531,7 @@ changes, or whose district's live rent moves, is re-scored automatically.
 
 Set `PROPERTIES_OWNED` in `.env`: at 2 or more, the next purchase is a 3rd+
 property, NBS caps the loan at **70% LTV** (from 1 Oct 2026), and scoring uses
-that instead of 80%.
+that instead of 80% (your own `LTV_RATIO` stays when it is lower).
 
 ## Live rent comps
 
@@ -578,11 +581,18 @@ amenities from OpenStreetMap instead of skipping.
 
 The public Overpass servers are often busy. A busy answer (429, 502, 503, 504,
 a dropped connection) is tried again after 3, 10 and 30 s, alternating between
-the servers in `OVERPASS_URL` (comma-separated; overpass-api.de and Kumi
-Systems' instance by default); a server that refuses (406) is skipped. After
-three points in a row with no answer, Overpass is left alone for 15 minutes.
-A point it didn't answer is not marked as checked: the risk backfill step
-asks it again on the next run (up to 200 a run), least recently asked first.
+the servers in `OVERPASS_URL` (comma-separated). By default these are
+[dresel.systems](https://ovp.dresel.systems/) (Europe) and
+[Private.coffee](https://overpass.private.coffee/) (before:
+overpass.kumi.systems), two free instances whose terms allow use by apps. The
+main server, overpass-api.de, refuses this app (406), and its operators ask
+apps to go elsewhere. A server that refuses is named in the log once and not
+asked again in that run. After three points in a row with no answer, Overpass
+is left alone for 15 minutes.
+A point it didn't answer is not marked as checked, and its transit and shops
+are stored as unknown ("—"), not as none: the risk backfill step asks it again
+on the next run (up to 200 a run), least recently asked first. The same goes
+for a flat the flood map didn't answer for.
 When most points of a step got no answer, the step is reported as failed
 instead of "✅". To see what each server answers from this machine:
 
@@ -652,17 +662,21 @@ expropriation, and restructuring / debt relief. A bank is one whose name ends
 in "-banka" / "-bank" too (Privatbanka, Volksbank, Sberbank) or SLSP / PSS /
 SZRB.
 
-**An entry the screen has no rule for no longer passes.** Part C is read for
-words that announce a right, a ban, a restriction, a note or proceedings; one
-that sits in no recognised entry makes the verdict ⚠ UNVERIFIED ("part C holds
-an entry the screen has no rule for — read it"). With an Anthropic key, Claude
-reads such a deed and its verdict stands, the entry shown as a soft flag.
+**An entry the screen has no rule for no longer passes.** Part C is cut into
+its entries, and each must be one a rule names, go on with the one before it
+in the words such entries are written in,
+or say nothing ("Bez zápisu", a change of name or address, the report's
+footer); so must each note under an owner in part B ("Poznámka", "Iné údaje").
+Anything else makes the verdict ⚠ UNVERIFIED ("part C holds an entry the screen
+has no rule for — read it"). With an Anthropic key, Claude reads such a deed
+and its verdict stands, the entry shown as a soft flag.
 
 **A PASS is read again**: from the cadastre itself once it is
 `LV_PASS_RECHECK_DAYS` (30) old, and weekly (`LV_PASS_RECHECK_DEAL_DAYS`) for a
-deal in OFFER or later. The card shows when the deed was checked, with a ⚠ on
+deal in OFFER or later; a Czech one from the výpis on file. A REJECTED flat
+stays rejected when a re-check can't reach the cadastre. The card shows when the deed was checked, with a ⚠ on
 a PASS over 30 days old. **📜 Read part C** on the card shows the stored deed's
-part C with the screen's reading marked.
+part C with the screen's reading marked, after any marked note from part B.
 
 How a check runs:
 
@@ -691,9 +705,11 @@ rejects a flat only once its own LV has been read. Until then the flat is
 The screen (`modules/lv_screen.py`) reads each encumbrance separately: a lien
 passes only when its **own** creditor ("v prospech …") is a bank or ŠFRB, and
 an exekúcia / konkurz / súdny spor — or a dražba (from part C on), výkon
-záložného práva, predbežné opatrenie, zaistenie or a dispute over ownership —
+záložného práva, výkon rozhodnutia, úpadok, a predbežné / neodkladné /
+zabezpečovacie opatrenie, zaistenie or a dispute over ownership —
 never passes, not even when the optional Claude read says otherwise. A
-leasing, insurance or factoring company of a banking group is not a bank. A report with no part C, or one cut short at
+leasing, insurance or factoring company of a banking group is not a bank. A deed whose part A lists no flat (the land's or the building's LV) is never
+taken as the flat's. A report with no part C, or one cut short at
 the reader's length cap (`LV_TEXT_MAX_CHARS` in `kataster_scraper.py`), is
 never called clean: it stays UNVERIFIED. Matching is inflection-aware ("začatie exekúcie",
 "záložným právom"). An easement is read within its own entry (up to the next
@@ -830,7 +846,9 @@ what it reads, page by page.
 site's menu to its ordinances, the property-tax ordinance first, and stops at
 the first dated rate. A municipality any listing is in is read on every click;
 the others at most once a month, as many as fit in 25 minutes a click (the
-never-read first) — the summary says how many are still due. Several
+never-read first) — the summary says how many are still due. One whose site
+gave no connection is due again after a day, and with no internet connection
+at all the update stops and leaves what is on file. Several
 municipalities share a name (four Porúbkas): such a one is charged its rate
 only when the listing names its district too. The first click, from a data
 centre in November 2026, read 487 municipalities: 83 villages gained their own
@@ -866,7 +884,8 @@ coefficient follows its population (`engine/property_tax_cz_data.json`).
 - every valid ordinance on the coefficients from the Sbírka právních předpisů
   územních samosprávných celků (sbirkapp.gov.cz), where every municipal
   ordinance since 2021 is published — each read once, since a published
-  ordinance never changes;
+  ordinance never changes (one that couldn't be downloaded is tried again on
+  the next update);
 - the municipality behind each ordinance's publisher (by IČO, from ARES).
 
 It combines them as the act says: an ordinance counts for a tax year only if
@@ -913,7 +932,7 @@ three are `.env` settings).
 > The personal health levy was previously modelled at 16%, which wrongly
 > over-favoured the s.r.o. route. Passive rental income under §6 ods. 3 of zákon
 > 595/2003 is exempt from health/social contributions; the first €500 is also
-> tax-exempt. s.r.o. deducts mortgage interest (personal §6(3) does not) but
+> tax-exempt. s.r.o. deducts mortgage interest (personal §6(3) does not by default) but
 > pays corporate **and** dividend tax. Confirm specifics with an účtovník.
 
 The tax figures live in `TAX_YEAR_RULES` in `config.py`, one table per tax
@@ -975,7 +994,8 @@ portals, and the week's three best new deals. `ALERT_DIGEST=0` turns it off.
 
 Nothing new, no message. The first run with alerts on doesn't list the deals
 already on the dashboard; it says how many there are and alerts on new ones
-from then on. An alert Telegram didn't take goes out with the next run.
+from then on. A long day's news comes in more than one message, problems first.
+An alert Telegram didn't take goes out with the next run, a missed day included.
 Messages carry listing facts only — never your notes, buyer names or LV texts.
 
 To set it up:
@@ -1068,7 +1088,7 @@ areas `TATRY`, `LIPTOV`, `BA1`, `PRAHA1`, `PRAHA2`) from Inside Airbnb,
 AirDNA or a local manager, and check the town's rules first.
 
 The card also shows this flat type's rental comps (rooms; furnishing in
-RENT COMPS) and how long such rental ads stay up. A Slovak **cooperative
+RENT COMPS). A Slovak **cooperative
 flat** (družstevný byt) is marked 🏘 COOPERATIVE · NO OWN LV and never
 called clean.
 
@@ -1089,7 +1109,8 @@ delete it):
 Of each kind, the newest 7 days are kept, then the newest copy of each of
 the last 4 weeks and of each of the last 6 months: half a year back
 (`BACKUP_KEEP_DAILY`, `BACKUP_KEEP_WEEKLY`, `BACKUP_KEEP_MONTHLY` in `.env`).
-That is also how long an erased owner's deed text can still sit in a backup;
+That is also how long an erased owner's deed text can still sit in a backup
+(the copies saved before a restore go by then too);
 the privacy notice says so from these settings. After the copy, the database
 gets its upkeep: fresh query statistics every run, and once a month a VACUUM
 that gives back the room deleted rows left. Back up now, or put a copy back:
@@ -1106,7 +1127,11 @@ write-ahead log can't corrupt the restored database. Each new copy is opened
 and checked (SQLite's quick_check) before it counts; `python -m modules.backup
 check <file>` checks any copy. A restore refuses a damaged file, and first
 saves the live database as `backups/pre-restore-<time>.db`: restoring the wrong
-copy is undone by restoring that one. The JSON export also lists each deal's
+copy is undone by restoring that one. A live database too damaged to read is
+moved to `backups/pre-restore-<time>.damaged.db` and the copy takes its place;
+one that is only in use is left alone, and the restore says so. A restore never
+changes who can log in: the accounts stay as they are now, not as they were in
+the copy (unless there are none, or the damaged file's can't be read). The JSON export also lists each deal's
 checklist, its documents (their contents are in the .db copy) and your alert
 rules.
 
@@ -1163,8 +1188,11 @@ expanders: **Imprint**, **Privacy notice** and **Terms of use**
 (and `OPERATOR_VAT_ID`, `OPERATOR_PHONE`) from `.env`; a missing one shows as
 "not set". The texts are a draft for this code: have a lawyer read them
 before anyone else uses the dashboard. A card's **🗑 Erase owners' data**
-removes one flat's deed text, the cadastre's answer, Claude's reading and a
-draft's seller (an owner's erasure request); the LV verdict stays.
+removes one flat's deed text, the cadastre's answer, Claude's reading, the
+names in the verdict's reason and a draft's seller (an owner's erasure
+request); the LV verdict and the kinds of entry behind it stay, and so does
+the LV number — clear it too if the next re-check shouldn't read the deed
+again.
 
 - Contract drafts are **DRAFT ONLY** — no legal validity
 - Always use **Notárska úschova** for fund transfers

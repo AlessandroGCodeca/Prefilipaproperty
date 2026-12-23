@@ -51,5 +51,7 @@ def ping(signal: str = "", body: str = "", post=None) -> bool:
                         f"{getattr(r, 'status_code', '?')}")
         return ok
     except Exception as e:
-        log.warning(f"Healthcheck {signal or 'success'} ping failed: {type(e).__name__}: {e}")
+        # Its type only: the error's text holds the ping address, and whoever
+        # has that can report a run that never happened.
+        log.warning(f"Healthcheck {signal or 'success'} ping failed: {type(e).__name__}")
         return False

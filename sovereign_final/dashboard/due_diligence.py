@@ -147,6 +147,8 @@ def _seller_checks(listing: dict, lid: str, cz: bool, disabled: bool) -> None:
         line = (f"{res['ico']} {res['name'] or ''} — {res['source']}: {res['status']}")
         if res["warnings"]:
             st.error("⛔ " + line + " · " + " ".join(res["warnings"]))
+        elif not res.get("ok", True):
+            st.warning("⚠ " + line + " — not checked, try again later")
         else:
             st.success("✅ " + line)
     st.caption("A person: search these by hand (insolvency is free; executions cost a small "

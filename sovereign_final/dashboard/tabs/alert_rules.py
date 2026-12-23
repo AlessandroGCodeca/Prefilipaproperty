@@ -129,7 +129,7 @@ def render(v) -> None:
         rules = [r for r in typed if r["enabled"]] or ([] if typed else [alerts.builtin_rule()])
         deals = alerts.qualifying_deals(rules) if rules else []
         told = alerts._sent("deal")
-        fresh = sum(1 for l in deals if alerts._deal_key(l) not in told)
+        fresh = sum(1 for l in deals if not alerts.is_told(l, told))
         st.markdown(f'<div class="muted">{len(deals)} listing(s) fit · {fresh} not announced '
                     f'yet</div>', unsafe_allow_html=True)
         html = ""

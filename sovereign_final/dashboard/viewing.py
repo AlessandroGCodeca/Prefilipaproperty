@@ -82,23 +82,38 @@ def render(l: dict, demo: bool, cz: bool) -> None:
                               if cz else "Replaces the ad's in the renovation estimate."))
         st.markdown(f'<div class="muted">{"CO ZKONTROLOVAT — ZAŠKRTNĚTE PROBLÉM" if cz else "WHAT TO LOOK AT — TICK A PROBLEM"}</div>',
                     unsafe_allow_html=True)
-        problems = {}
+        problems, noted = {}, []
+        # Lines the last SAVE kept for their note alone: tick them now (a box
+        # can't be changed in the run that has drawn it).
+        for key in st.session_state.pop(f"_vw_tick_{lid}", ()):
+            st.session_state[f"vw_{key}_{lid}"] = True
         for key, en, cs in CHECKS:
             had = key in saw["problems"]
             ticked = st.checkbox(cs if cz else en, value=had, key=f"vw_{key}_{lid}")
             note = st.text_input("Poznámka" if cz else "Note", value=saw["problems"].get(key, ""),
                                  key=f"vw_{key}_note_{lid}", label_visibility="collapsed",
                                  placeholder="Poznámka" if cz else "Note")
-            if ticked:
+            # A note without its tick is still something seen there: it was
+            # dropped without a word. Unticking a saved line does drop its note.
+            if ticked or (note.strip() and not had):
                 problems[key] = note
+                if not ticked:
+                    noted.append(key)
         vibe = st.slider("Dojem" if cz else "How it felt", 1, 10, 6, key=f"vw_vibe_{lid}")
         impression = st.text_area("Poznámky z prohlídky" if cz else "Notes from the viewing",
                                   key=f"vw_notes_{lid}", height=90)
         if st.form_submit_button("ULOŽIT PROHLÍDKU" if cz else "SAVE THE VIEWING",
                                  disabled=demo, width="stretch", type="primary"):
             set_viewing(lid, cond, problems)
-            if impression.strip():
-                add_annotation(lid, impression.strip(), int(vibe))
+            st.session_state[f"_vw_tick_{lid}"] = noted
+            # The boxes keep their text, so SAVE pressed again after one more
+            # tick stored the same impression a second time.
+            said = (impression.strip(), int(vibe))
+            if said[0] and st.session_state.get(f"_vw_said_{lid}") != said:
+                add_annotation(lid, *said)
+                st.session_state[f"_vw_said_{lid}"] = said
+                from dashboard.listing_cache import clear_listing_cache
+                clear_listing_cache()           # the notes are cached with the listings
             st.toast("Uloženo." if cz else "Viewing saved.")
             saw = {"condition": cond, "problems": problems}
 
@@ -121,9 +136,14 @@ def render(l: dict, demo: bool, cz: bool) -> None:
                              accept_multiple_files=True, key=f"vw_photos_{lid}", disabled=demo)
     if shots and st.button("ULOŽIT FOTKY" if cz else "SAVE THE PHOTOS", key=f"vw_save_ph_{lid}"):
         kept = 0
+        # The files stay in the uploader: a second press skips those stored.
+        stored = st.session_state.setdefault(f"vw_stored_{lid}", set())
         for f in shots:
+            if f.file_id in stored:
+                continue
             try:
                 add_deal_file(lid, "Photo", f"viewing-{f.name}", f.getvalue(), f.type)
+                stored.add(f.file_id)
                 kept += 1
             except ValueError as e:
                 st.warning(f"{f.name}: {e}")

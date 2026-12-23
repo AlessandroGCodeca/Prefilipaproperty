@@ -120,7 +120,7 @@ def render_card(l, v):
     rent     = l.get("estimated_rent_eur", 0) or 0
     price    = l.get("price_eur", 0) or 0
     size     = l.get("size_m2", 0) or 0
-    district = l.get("district","—")
+    district = l.get("district") or "—"
     title    = l.get("title") or district
     # get_all_active LEFT JOINs location_scores: a listing without a Location
     # IQ row has these keys, set to None, so a .get() default never applies.
@@ -376,7 +376,7 @@ def render_card(l, v):
             st.markdown(f'<div class="muted" style="margin-top:6px;color:var(--caution)">⚠ Rent uses '
                         f'{why}. Check local rents before trusting the surplus.</div>',
                         unsafe_allow_html=True)
-        # This flat type's own rental comps and how long such ads stay up
+        # This flat type's own rental comps
         # (engine/rent_comps, M10 of the 12 Nov audit).
         if not cz_mkt and not using_demo:
             from dashboard.listing_cache import rent_types
@@ -475,7 +475,8 @@ def render_card(l, v):
                 inv = _an(price, size, district or "", rent_override=rent or None,
                           ltv=inv_ltv,
                           rate=l.get("mortgage_rate_used") or base_rate,
-                          term_years=int(l.get("loan_term_years") or base_term), **mkw(l))
+                          term_years=int(l.get("loan_term_years") or base_term),
+                          hoa_override=l.get("hoa_monthly"), **mkw(l))
                 sts = l.get(f"stress_surplus_{stress_k}")
                 s_sro = stress_k == "sro"
                 inv_s = inv.surplus_sro if s_sro else inv.surplus_personal
@@ -496,7 +497,7 @@ def render_card(l, v):
             st.markdown(f'<div class="muted">{T("LOCATION IQ")}</div>', unsafe_allow_html=True)
             precision = l.get("geo_precision")
             loc_rows = [
-                (T("Transit"),        f"{transit:.0f}m {'✅' if (transit or 9999) <= 560 else '⚠️'}" if transit else "—"),
+                (T("Transit"),        f"{transit:.0f}m {'✅' if transit <= 560 else '⚠️'}" if transit is not None else "—"),
                 (T("Amenities"),      "—" if l.get("amenity_count") is None else
                                       f"{l['amenity_count']} {'✅' if l['amenity_count'] >= 3 else '⚠️'}"),
                 (T("Walkability"),    _of100(l.get("walkability_score"))),
@@ -505,7 +506,7 @@ def render_card(l, v):
                 (T("Noise"),          _risk_label(l.get("noise_flag"), T("⚠️ ≥65 dB source"), T("✅ Clear"), T)),
                 (T("Flood (Q100)"),   _risk_label(l.get("flood_zone"), T("⚠️ In flood area"), T("✅ Clear"), T)),
                 (T("Geocode"),        precision or "—"),
-                (T("Energy Class"),   l.get("energy_class","?")),
+                (T("Energy Class"),   esc(l.get("energy_class") or "?")),
                 (T("Floor"),          _floor_label(l) or "—"),
                 (T("Building"),       " ".join(T(x) for x, c in (("🛗 elevator", "has_elevator"),
                                                               ("📦 cellar", "has_cellar"),
@@ -542,8 +543,11 @@ def render_card(l, v):
                           placeholder="např. prohlídka so 10:00" if cz else "e.g. viewing Sat 10:00")
             # Demo rows aren't in the database: writing their ids would leave
             # deal stages (and LV checks, notes) for listings that don't exist.
-            st.button(T("SAVE STAGE"), key=f"stgb_{lid}", width="stretch",
-                      disabled=using_demo, on_click=_save_stage, args=(lid,))
+            if st.button(T("SAVE STAGE"), key=f"stgb_{lid}", width="stretch",
+                         disabled=using_demo, on_click=_save_stage, args=(lid,)):
+                # This click redraws the card alone, with the row it had: the
+                # whole page shows the new stage in the header and the board.
+                st.rerun()
         with s2:
             v = l.get("_vibe")
             if v:
@@ -619,14 +623,27 @@ def render_card(l, v):
         if verify and not access.refuse():
             try:
                 from modules.debt_bot import reverify
-                if cz_mkt and (lv_doc or "").strip() != _LV_DOCS.get(lid, "").strip():
+                # The boxes are compared with what this card stored last, if it
+                # has: a check redraws the card alone, with the row it was drawn
+                # from. Compared with that row, a number corrected back to the
+                # first one read as unchanged, and the wrong one was checked again.
+                drawn = (l.get("lv_number") or "", l.get("cadastral_area") or "",
+                         _LV_DOCS.get(lid, "").strip())
+                was, stored = st.session_state.get(f"_lvsaved_{lid}") or (drawn, drawn)
+                if was != drawn:                # the page has loaded a newer row since
+                    stored = drawn
+                doc_in = (lv_doc or "").strip()
+                if cz_mkt and doc_in != stored[2]:
                     from database import set_lv_document
                     set_lv_document(lid, lv_doc or "")
+                    stored = (*stored[:2], doc_in)
+                    st.session_state[f"_lvsaved_{lid}"] = (drawn, stored)
                     clear_listing_cache()   # even if the check below fails
                 lv_in = flat_lv.strip()
                 ku_in = flat_ku.strip()
-                changed = (lv_in != (l.get("lv_number") or "")
-                           or ku_in != (l.get("cadastral_area") or ""))
+                changed = (lv_in, ku_in) != stored[:2]
+                if changed:
+                    st.session_state[f"_lvsaved_{lid}"] = (drawn, (lv_in, ku_in, stored[2]))
                 with st.spinner("Checking the cadastre..."), _quick_cadastre(l):
                     r = reverify(lid, lv_number=lv_in if changed else None,
                                  cadastral_area=ku_in if changed else "")

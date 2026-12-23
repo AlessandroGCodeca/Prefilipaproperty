@@ -4,6 +4,7 @@ and the small query helpers every topic shares (market filter, table check).
 """
 
 import logging
+import sqlite3
 
 import database as _db  # get_conn through the package: tests swap database.get_conn
 
@@ -372,12 +373,23 @@ CREATE TABLE IF NOT EXISTS property_tax_cz (
 """
 
 
+def add_column(conn, table: str, name: str, sqltype: str) -> None:
+    """ALTER TABLE … ADD COLUMN, for a column just seen to be missing. The
+    dashboard and the scheduler can both be upgrading the file: the one that
+    comes second finds the column there, which is what it wanted."""
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column name" not in str(e):
+            raise
+
+
 def _ensure_dev_project_column(conn):
     """Add is_dev_project column to existing DBs that pre-date this column.
     Safe no-op when the column already exists."""
     cols = [row[1] for row in conn.execute("PRAGMA table_info(listings)")]
     if "is_dev_project" not in cols:
-        conn.execute("ALTER TABLE listings ADD COLUMN is_dev_project INTEGER DEFAULT 0")
+        add_column(conn, "listings", "is_dev_project", "INTEGER DEFAULT 0")
         conn.commit()
 
 
@@ -430,7 +442,7 @@ def _ensure_cashflow_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(cashflow_scores)")]
     for name, sqltype in _CASHFLOW_NEW_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE cashflow_scores ADD COLUMN {name} {sqltype}")
+            add_column(conn, "cashflow_scores", name, sqltype)
     if cols and "market_discount" not in cols:
         n = conn.execute("DELETE FROM cashflow_scores").rowcount
         conn.execute(
@@ -518,7 +530,23 @@ _ENRICHMENT_COLUMNS = {
     # When Location IQ last failed to geocode the listing (no row written):
     # get_unscored_location puts it behind every listing not yet tried.
     "location_tried_at":  "TEXT",
+    # When the listing was retired (is_active went to 0), kept by the trigger
+    # below; NULL while it is active, and on rows retired before this existed.
+    "retired_at":         "TEXT",
 }
+
+# A trigger, because a listing is retired in several places (its page says it
+# is gone, 21 days unseen, a portal's own clean-up) and each must date it.
+_RETIRED_AT_TRIGGER = """
+    CREATE TRIGGER IF NOT EXISTS listings_retired_at
+    AFTER UPDATE OF is_active ON listings
+    WHEN COALESCE(OLD.is_active, 1) != COALESCE(NEW.is_active, 1)
+    BEGIN
+        UPDATE listings SET retired_at = CASE WHEN NEW.is_active = 0
+            THEN strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now') END
+        WHERE id = NEW.id;
+    END
+"""
 
 
 def _ensure_enrichment_columns(conn):
@@ -526,7 +554,8 @@ def _ensure_enrichment_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(listings)")]
     for name, sqltype in _ENRICHMENT_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE listings ADD COLUMN {name} {sqltype}")
+            add_column(conn, "listings", name, sqltype)
+    conn.execute(_RETIRED_AT_TRIGGER)
     conn.commit()
 
 
@@ -541,6 +570,12 @@ _LOCATION_NEW_COLUMNS = {
     # When the risk answers were last asked for, answered or not: a point
     # OpenStreetMap didn't answer is asked again later, after the others.
     "risk_tried_at":       "TEXT",
+    # When transit and shops were last really answered. NULL on a row holding
+    # 9999 m or no shops: that may be an outage written down as a fact.
+    "facts_checked_at":    "TEXT",
+    # When the geocode was made or confirmed under the current precision rules
+    # (get_geocodes_to_recheck looks once at the rows without it).
+    "geo_checked_at":      "TEXT",
 }
 
 
@@ -548,14 +583,14 @@ def _ensure_location_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(location_scores)")]
     for name, sqltype in _LOCATION_NEW_COLUMNS.items():
         if name not in cols:
-            conn.execute(f"ALTER TABLE location_scores ADD COLUMN {name} {sqltype}")
+            add_column(conn, "location_scores", name, sqltype)
     conn.commit()
 
 
 def _ensure_rent_comps_columns(conn):
     cols = [row[1] for row in conn.execute("PRAGMA table_info(rent_comps)")]
     if "eur_per_m2" not in cols:
-        conn.execute("ALTER TABLE rent_comps ADD COLUMN eur_per_m2 REAL")
+        add_column(conn, "rent_comps", "eur_per_m2", "REAL")
     conn.commit()
     if cols and "market" not in cols:
         _rebuild_rent_comps_with_market(conn)
@@ -621,7 +656,7 @@ def _ensure_market_columns(conn):
         cols = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
         for name, sqltype in _MARKET_COLUMNS.items():
             if name not in cols:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sqltype}")
+                add_column(conn, table, name, sqltype)
     conn.commit()
 
 
@@ -650,17 +685,28 @@ def _backfill_listing_coords(conn):
     their listings. upsert_location now mirrors coordinates as it writes, but
     rows scored before that fix left listings.lat/lng NULL — and the satellite
     view / MAPS buttons read the listing columns. Idempotent (fills NULLs only).
-    Those coordinates were geocoded from the address, so they're marked so."""
+    Those coordinates were geocoded from the address, so they're marked so.
+
+    A point outside the listing's country (a flat abroad, a namesake village)
+    is left out, as upsert_location leaves it out, and taken off the listings
+    an earlier version of this put it on."""
+    from scraper.geo import as_pin
     _ensure_enrichment_columns(conn)
-    conn.execute("""
-        UPDATE listings SET
-            lat = (SELECT lc.lat FROM location_scores lc WHERE lc.listing_id = listings.id),
-            lng = (SELECT lc.lng FROM location_scores lc WHERE lc.listing_id = listings.id),
-            coords_source = 'geocode'
-        WHERE lat IS NULL
-          AND EXISTS (SELECT 1 FROM location_scores lc
-                      WHERE lc.listing_id = listings.id AND lc.lat IS NOT NULL)
-    """)
+    _ensure_market_columns(conn)
+    outside = [(lid,) for lid, lat, lng, market in conn.execute(
+                   "SELECT id, lat, lng, market FROM listings "
+                   "WHERE coords_source = 'geocode' AND lat IS NOT NULL").fetchall()
+               if not as_pin(lat, lng, market or "sk")]
+    conn.executemany("UPDATE listings SET lat = NULL, lng = NULL, coords_source = NULL "
+                     "WHERE id = ?", outside)
+    found = conn.execute(
+        "SELECT l.id, lc.lat, lc.lng, l.market FROM listings l "
+        "JOIN location_scores lc ON lc.listing_id = l.id "
+        "WHERE l.lat IS NULL AND lc.lat IS NOT NULL").fetchall()
+    conn.executemany("UPDATE listings SET lat = ?, lng = ?, coords_source = 'geocode' "
+                     "WHERE id = ?",
+                     [(lat, lng, lid) for lid, lat, lng, market in found
+                      if as_pin(lat, lng, market or "sk")])
     conn.commit()
 
 
@@ -694,7 +740,9 @@ def _rescreen_lv_passes(conn) -> int:
       flag: every flat rejected on a lien is checked again;
     - version 4 added twelve kinds of entry and stopped passing a part C
       entry no rule names (every PASS again), and recognises one-word bank
-      names such as Privatbanka and SLSP (every lien rejection again)."""
+      names such as Privatbanka and SLSP (every lien rejection again);
+    - version 5 reads court orders since 2016, every note under an owner and
+      every entry of part C (every PASS again)."""
     from modules.lv_screen import RULES_VERSION
     conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
     row = conn.execute("SELECT value FROM app_state WHERE key = 'lv_rules_sk'").fetchone()
@@ -702,9 +750,8 @@ def _rescreen_lv_passes(conn) -> int:
     if stored >= RULES_VERSION:
         return 0
     n = 0
-    # Every version so far changes what a PASS means (2, 4) or which liens
-    # reject (3, 4), so both groups go back whenever the rules are newer.
-    if stored < 4:
+    # Versions 2, 4 and 5 change what a PASS means, 3 and 4 which liens reject.
+    if stored < 5:
         n += conn.execute(
             "UPDATE listings SET lv_status = 'PENDING', "
             "lv_detail = 'Checked again under updated LV rules (more kinds of entry "
@@ -720,6 +767,29 @@ def _rescreen_lv_passes(conn) -> int:
             "AND id IN (SELECT listing_id FROM rejections_log WHERE reason = 'záložné právo')"
         ).rowcount
     conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES ('lv_rules_sk', ?)",
+                 (str(RULES_VERSION),))
+    return n
+
+
+def _rescreen_lv_cz(conn) -> int:
+    """The same for Czech verdicts (modules.lv_screen_cz.RULES_VERSION): each
+    PASS, and each rejection on a lien, is read again from the výpis on file."""
+    from modules.lv_screen_cz import RULES_VERSION
+    conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+    row = conn.execute("SELECT value FROM app_state WHERE key = 'lv_rules_cz'").fetchone()
+    if row and int(row[0]) >= RULES_VERSION:
+        return 0
+    n = 0
+    if _has_table(conn, "lv_documents"):
+        n = conn.execute(
+            "UPDATE listings SET lv_status = 'PENDING', "
+            "lv_detail = 'Checked again under updated LV rules (a pledgee enforcing its "
+            "lien blocks; a bank''s negative pledge does not).' "
+            "WHERE market = 'cz' AND id IN (SELECT listing_id FROM lv_documents) "
+            "AND (lv_status IN ('PASS', 'CLEAN') OR (lv_status = 'REJECTED' AND id IN "
+            "(SELECT listing_id FROM rejections_log WHERE reason = 'zástavní právo')))"
+        ).rowcount
+    conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES ('lv_rules_cz', ?)",
                  (str(RULES_VERSION),))
     return n
 
@@ -745,6 +815,7 @@ def init_db():
         _backfill_listing_coords(conn)
         _mark_legacy_lv_passes_unverified(conn)
         _rescreen_lv_passes(conn)
+        _rescreen_lv_cz(conn)
         # rent_comps used to be seeded with hand-typed 'baseline_2026' rows
         # (invented sample counts, never read). The table now holds only live
         # comps built from scraped rentals (engine/rent_comps), so the seed rows

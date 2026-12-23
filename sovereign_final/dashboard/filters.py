@@ -44,6 +44,9 @@ DEFAULTS = {
     "structure": None,            # the first of the sidebar's STRUCTURES
 }
 _LAST = "filters_last"
+# The portals offered when a set was stored: one added since wasn't unticked
+# by anybody, so it shows. A set stored without this keeps its list as it is.
+_OFFERED = "_offered_sources"
 
 
 def _conn():
@@ -85,7 +88,9 @@ def _valid(key: str, value, sources: list[str], structures: list[str]):
     if key in ("fl_classes", "fl_sources", "fl_cond"):
         allowed = {"fl_classes": CLASSES, "fl_sources": sources, "fl_cond": CONDITIONS}[key]
         if isinstance(value, list):
-            return [v for v in value if v in allowed]
+            kept = [v for v in value if v in allowed]
+            # Every portal it named is gone: all, not an empty page.
+            return default if key == "fl_sources" and value and not kept else kept
         return default
     if key == "fl_district":
         return str(value)[:80] if isinstance(value, str) else default
@@ -94,9 +99,21 @@ def _valid(key: str, value, sources: list[str], structures: list[str]):
     return value if isinstance(value, bool) else default
 
 
+def _with_new_sources(values: dict, sources: list[str]) -> dict:
+    """`values` with the portals added since they were stored ticked."""
+    picked, offered = values.get("fl_sources"), values.get(_OFFERED)
+    if not picked or not isinstance(picked, list) or not isinstance(offered, list):
+        return values
+    return {**values, "fl_sources": picked + [s for s in sources
+                                              if s not in offered and s not in picked]}
+
+
 def current() -> dict:
-    """The filters as they are on the page."""
-    return {k: st.session_state[k] for k in DEFAULTS if k in st.session_state}
+    """The filters as they are on the page, and the portals it offered."""
+    out = {k: st.session_state[k] for k in DEFAULTS if k in st.session_state}
+    if _OFFERED in st.session_state:
+        out[_OFFERED] = st.session_state[_OFFERED]
+    return out
 
 
 def _read_last() -> dict:
@@ -116,11 +133,12 @@ def init(sources: list[str], structures: list[str]) -> None:
     """Before the filter widgets are drawn: each one this session hasn't set
     yet gets its remembered value, else its default."""
     saved = None
+    st.session_state[_OFFERED] = list(sources)
     for key in DEFAULTS:
         if key in st.session_state:
             continue
         if saved is None:
-            saved = _read_last()
+            saved = _with_new_sources(_read_last(), sources)
         st.session_state[key] = _valid(key, saved.get(key, object()), sources, structures)
 
 
@@ -187,6 +205,7 @@ def apply_saved(sources: list[str], structures: list[str]) -> None:
     values = _saved(name) if name else {}
     if not values:
         return
+    values = _with_new_sources(values, sources)
     for key in DEFAULTS:
         st.session_state[key] = _valid(key, values.get(key, object()), sources, structures)
     save_last()

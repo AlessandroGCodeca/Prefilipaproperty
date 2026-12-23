@@ -73,7 +73,10 @@ def settle(row: dict, detail: dict, now: str, dry_run: bool = False) -> set[str]
         if not dry_run:
             deactivate_listings([row["url"]])
         return {"gone"}
-    if not detail:
+    # A page with nothing of the flat on it (a block page has a title too)
+    # does not show that the listing is still there: nothing is written, and
+    # last_seen_at stays.
+    if not any(detail.get(k) for k in ("price", "size", "address", "slug_url")):
         return set()
 
     listing = {

@@ -84,8 +84,9 @@ def build_offer_sheet(l: dict, comps: list[dict], *, price_history: dict | None 
     price, size = l.get("price_eur") or 0, l.get("size_m2") or 0
     ask_m2 = _per_m2(l)
     pdf.h1(f"Offer sheet — {l.get('title') or l.get('district') or 'listing'}")
-    pdf.para(f"{l.get('address_raw') or l.get('district') or ''} · {size:.0f} m²"
-             + (f" · {l['rooms']} rooms" if l.get("rooms") else "")
+    pdf.para(" · ".join(x for x in (l.get("address_raw") or l.get("district"),
+                                    f"{size:.0f} m²" if size else "",
+                                    f"{l['rooms']:g} rooms" if l.get("rooms") else "") if x)
              + f"\n{(l.get('source') or '').upper()} · {l.get('url') or ''}"
              f"\nPrepared {doc_stamp(generated_at)}", size=8, color=MUTED)
 

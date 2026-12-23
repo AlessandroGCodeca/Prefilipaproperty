@@ -10,7 +10,9 @@ A straight line misleads across a river, a motorway or a hill.
                  and paused, and every answer is kept (travel_times).
   transit      — Google Routes API (GOOGLE_ROUTES_API_KEY, with the Routes
                  API enabled in Google Cloud); no free keyless service plans
-                 public transport for both countries.
+                 public transport for both countries. Asked for leaving at
+                 08:00 on the next working day, whenever the question is put:
+                 the answer is kept, and a night timetable says nothing.
 
 Times are in minutes, door to door as the router sees it; a missing time
 means the router found no way.
@@ -21,7 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import database as _db
 
@@ -34,6 +36,11 @@ ORS = "https://api.openrouteservice.org/v2/matrix/{profile}"
 ORS_PROFILE = {"walk": "foot-walking", "drive": "driving-car"}
 GOOGLE = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 BATCH = {"osrm": 80, "ors": 200, "google": 50}
+# What a kept answer's provider column says. Google's changed when the hour of
+# departure was fixed: the times asked at any hour before that are asked anew.
+KEPT_AS = {"google": "google 08:00"}
+# In a provider's list: it gave no answer for this one (None is "no way").
+NO_ANSWER = object()
 PAUSE_S = 1.0
 TIMEOUT_S = 40
 
@@ -81,6 +88,22 @@ def _ors(target, chunk, mode, post=None, get=None):
     return [row[0] / 60 if row and row[0] is not None else None for row in r.json()["durations"]]
 
 
+def next_morning(now: datetime | None = None) -> str:
+    """08:00 on the next working day, in Slovak and Czech time, as the Routes
+    API takes it (UTC)."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        local = now.astimezone(ZoneInfo("Europe/Bratislava"))
+    except Exception:                   # no time zone data (Windows): this computer's zone
+        local = now.astimezone()
+    day = local + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    at_8 = day.replace(hour=8, minute=0, second=0, microsecond=0)
+    return at_8.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _google(target, chunk, mode, post=None, get=None):
     import requests
     post = post or requests.post
@@ -89,14 +112,20 @@ def _google(target, chunk, mode, post=None, get=None):
         return {"waypoint": {"location": {"latLng": {"latitude": lat, "longitude": lng}}}}
     r = post(GOOGLE, timeout=TIMEOUT_S,
              headers={"X-Goog-Api-Key": os.environ["GOOGLE_ROUTES_API_KEY"],
-                      "X-Goog-FieldMask": "originIndex,destinationIndex,duration,condition"},
+                      "X-Goog-FieldMask": "originIndex,destinationIndex,duration,condition,status"},
              json={"origins": [wp(lat, lng) for lat, lng in chunk], "destinations": [wp(*target)],
-                   "travelMode": "TRANSIT"})
+                   "travelMode": "TRANSIT", "departureTime": next_morning()})
     r.raise_for_status()
-    out = [None] * len(chunk)
+    # One flat can fail (out of quota) while the others are answered: only a
+    # route, or Google's word that there is none, is an answer.
+    out: list = [NO_ANSWER] * len(chunk)
     for el in r.json():
+        if (el.get("status") or {}).get("code"):
+            continue
         if el.get("condition") == "ROUTE_EXISTS" and el.get("duration"):
-            out[el["originIndex"]] = float(el["duration"].rstrip("s")) / 60
+            out[el.get("originIndex", 0)] = float(el["duration"].rstrip("s")) / 60
+        elif el.get("condition") == "ROUTE_NOT_FOUND":
+            out[el.get("originIndex", 0)] = None
     return out
 
 
@@ -106,16 +135,19 @@ _CALL = {"osrm": _osrm, "ors": _ors, "google": _google}
 def travel_times(target: tuple[float, float], origins: dict[str, tuple[float, float]],
                  mode: str, post=None, get=None) -> dict[str, float | None]:
     """{origin id: minutes to `target`} for each origin (lat, lng); answers
-    already kept are not asked again."""
+    already kept are not asked again. An origin the provider gave no answer
+    for is left out, and asked again the next time."""
     if mode not in MODES:
         raise ValueError(mode)
     who = provider(mode)
+    kept_as = KEPT_AS.get(who, who)
     tkey = _key(*target)
     conn = _db.get_conn()
     try:
         _ensure(conn)
         known = {r[0]: r[1] for r in conn.execute(
-            "SELECT origin, minutes FROM travel_times WHERE target=? AND mode=?", (tkey, mode))}
+            "SELECT origin, minutes FROM travel_times WHERE target=? AND mode=? "
+            "AND (mode != 'transit' OR provider = ?)", (tkey, mode, kept_as))}
     finally:
         conn.close()
     out, todo = {}, []
@@ -138,9 +170,11 @@ def travel_times(target: tuple[float, float], origins: dict[str, tuple[float, fl
         try:
             _ensure(conn)
             for (oid, (lat, lng)), m in zip(chunk, mins):
+                if m is NO_ANSWER:
+                    continue
                 out[oid] = round(m, 1) if m is not None else None
                 conn.execute("INSERT OR REPLACE INTO travel_times VALUES (?,?,?,?,?,?)",
-                             (_key(lat, lng), tkey, mode, out[oid], who, now))
+                             (_key(lat, lng), tkey, mode, out[oid], kept_as, now))
             conn.commit()
         finally:
             conn.close()

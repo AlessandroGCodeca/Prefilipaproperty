@@ -100,15 +100,13 @@ def _local_stamp(iso: str | None) -> tuple[str, str]:
     return ts.strftime("%Y-%m-%d %H:%M"), ts.strftime("%Y%m%d_%H%M")
 
 def days_since(iso: str | None, now=None) -> int | None:
-    """Whole days since a stored (UTC) timestamp; None when it can't be read."""
-    from datetime import datetime, timezone
-    try:
-        when = datetime.fromisoformat((iso or "").strip())
-    except ValueError:
+    """Calendar days in Bratislava since a stored (UTC) timestamp, so last
+    night's is "yesterday" this morning; None when it can't be read."""
+    from modules.contract_draft import local_now, to_local
+    when = to_local(iso or "")
+    if when is None:
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max(((now or datetime.now(timezone.utc)) - when).days, 0)
+    return max(((to_local(now) or local_now()).date() - when.date()).days, 0)
 
 
 def last_seen_label(l, cz: bool = False) -> str:
@@ -135,12 +133,12 @@ def lv_checked_label(l, cz: bool = False) -> str:
     """"checked 3 Nov (9 days ago)" for a listing whose title deed was
     checked — with a ⚠ on a PASS older than LV_OLD_DAYS, which says the deed
     was clean then, not now. "" when no check is on record."""
-    from datetime import datetime
+    from modules.contract_draft import to_local
     stamp = l.get("lv_checked_at")
     days = days_since(stamp)
     if days is None:
         return ""
-    when = datetime.fromisoformat(stamp.strip())
+    when = to_local(stamp)
     ago = ("today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago")
     if cz:
         ago = ("dnes" if days == 0 else "včera" if days == 1 else f"před {days} dny")
@@ -305,7 +303,7 @@ def amt(l, v, suffix: str = "") -> str:
     """An unsigned amount as a Slovak card always wrote it (€1,234/mo); a
     Czech card's in Kč (1 234 Kč/měs.)."""
     if (l.get("_cur") or "EUR") == "EUR":
-        return f"€{v:,.0f}{suffix}"
+        return fe(v, suffix=suffix, signed=False)
     return money(l, v, suffix, signed=False)
 
 

@@ -32,9 +32,11 @@ the Czech one in modules/risk_data_cz.
 
 from __future__ import annotations
 
+import html
 import logging
 import math
 import os
+import re
 import time
 
 import requests
@@ -68,8 +70,9 @@ def _haversine(lat1, lng1, lat2, lng2) -> float:
 
 # ── Geocoding (Nominatim) ────────────────────────────────────────────────────
 _NOMINATIM_ADDRESS = {"house", "building", "house_number"}
-_NOMINATIM_STREET = {"road", "street", "pedestrian", "residential", "square",
-                     "neighbourhood", "quarter"}
+# Not "quarter" or "neighbourhood": those can be kilometres across, and their
+# middle says nothing about the noise or flood risk at the flat.
+_NOMINATIM_STREET = {"road", "street", "pedestrian", "residential", "square"}
 
 
 def nominatim_precision(result: dict) -> str:
@@ -80,9 +83,22 @@ def nominatim_precision(result: dict) -> str:
         return "address"
     if kind in _NOMINATIM_ADDRESS:
         return "address"
+    if kind == "residential" and (result.get("category") or result.get("class")) == "landuse":
+        return "area"           # a housing estate's outline, not a residential street
     if kind in _NOMINATIM_STREET:
         return "street"
     return "area"
+
+
+# Requests a geocoder didn't answer (no network, overloaded, out of quota).
+# The geocoders return (None, None, "") for that as for an address they don't
+# know; a caller that needs the difference compares this before and after.
+geocode_silent = 0
+
+
+def note_geocoder_silent() -> None:
+    global geocode_silent
+    geocode_silent += 1
 
 
 _last_nominatim = 0.0
@@ -107,9 +123,14 @@ def geocode_nominatim(address: str, market: str = "sk") -> tuple[float | None, f
         r = requests.get(NOMINATIM_URL, params=params, timeout=15,
                          headers={"User-Agent": USER_AGENT})
         _last_nominatim = time.monotonic()
-        results = r.json() if r.status_code == 200 else []
+        if r.status_code != 200:
+            log.warning(f"    Nominatim: HTTP {r.status_code}")
+            note_geocoder_silent()
+            return None, None, ""
+        results = r.json()
     except Exception as e:
         log.warning(f"    Nominatim error: {type(e).__name__}")
+        note_geocoder_silent()
         return None, None, ""
     if not results:
         return None, None, ""
@@ -153,10 +174,13 @@ def geocode_mapy(address: str, market: str = "sk", api_key: str | None = None,
                     "limit": 3, "type": list(MAPY_TYPES), "locality": cc.lower()})
         if r.status_code != 200:
             log.warning(f"    Mapy.com geocoder: HTTP {r.status_code}")
+            if r.status_code == 429 or r.status_code >= 500:
+                note_geocoder_silent()
             return None, None, ""
         items = r.json().get("items") or []
     except Exception as e:
         log.warning(f"    Mapy.com geocoder error: {type(e).__name__}")
+        note_geocoder_silent()
         return None, None, ""
     for it in items:
         country = next((x.get("isoCode") for x in it.get("regionalStructure") or []
@@ -204,10 +228,13 @@ out tags center qt;"""
 # The public Overpass servers are often at capacity: they answer 429, 502,
 # 503 or 504 ("retry using exponential backoff"), or drop the connection
 # mid-handshake (SSLError). Such an answer is tried again after a pause that
-# grows (OSM_BACKOFF_S), on the next server of OVERPASS_URL in turn; a server
-# that refuses outright (406, 403, 400) is not asked again for that point.
+# grows (OSM_BACKOFF_S), on the next server of OVERPASS_URL in turn.
 OSM_RETRY_STATUS = (429, 502, 503, 504)
 OSM_BACKOFF_S = (3, 10, 30)
+# A server that refuses outright (406, 403, 400) refuses every point alike:
+# it is said once and not asked again for OSM_REFUSED_S (or until the next
+# run of a step, reset_osm_pause).
+OSM_REFUSED_S = 6 * 60 * 60
 # After OSM_PAUSE_AFTER points in a row with no answer from any server, the
 # servers are left alone for OSM_PAUSE_S: a run doesn't spend an hour
 # waiting on an outage. The points asked meanwhile get no answer, are not
@@ -216,6 +243,7 @@ OSM_PAUSE_AFTER = 3
 OSM_PAUSE_S = 15 * 60
 _osm_fails_in_row = 0
 _osm_paused_until = 0.0
+_osm_refused_until: dict[str, float] = {}
 
 
 def overpass_urls() -> list[str]:
@@ -223,9 +251,23 @@ def overpass_urls() -> list[str]:
 
 
 def reset_osm_pause() -> None:
-    """Forget the failures in a row (tests; each run of a step may too)."""
+    """Forget the failures in a row and the refusals, and the flood maps'
+    (tests; each run of a step does too)."""
     global _osm_fails_in_row, _osm_paused_until
     _osm_fails_in_row, _osm_paused_until = 0, 0.0
+    _osm_refused_until.clear()
+    _flood_fails.clear()
+    _flood_paused_until.clear()
+
+
+def _osm_error(body: str) -> str:
+    """What an Overpass error page says went wrong. Overpass answers 200 with
+    an HTML page when its database isn't running or the query fails: the
+    reason stands after a bold "Error"."""
+    m = re.search(r"Error\s*</strong>\s*:\s*(.+?)\s*</p>", body or "", re.S)
+    if not m:
+        return "not JSON"
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", m.group(1))))[:120]
 
 
 def _one_post(url: str, q: str) -> tuple[str, list[dict] | None, str]:
@@ -242,7 +284,7 @@ def _one_post(url: str, q: str) -> tuple[str, list[dict] | None, str]:
         try:
             payload = r.json()
         except ValueError:
-            return "retry", None, "not JSON"
+            return "retry", None, _osm_error(getattr(r, "text", ""))
         # A query that hit its timeout or memory cap still answers 200,
         # with partial (often empty) elements and a "remark". Empty would
         # read as "nothing nearby", so it counts as no answer.
@@ -263,10 +305,9 @@ def fetch_osm(lat: float, lng: float) -> list[dict] | None:
         return None
     q = overpass_query(lat, lng)
     servers = overpass_urls()
-    refused: set[str] = set()
     whys = []
     for attempt in range(len(OSM_BACKOFF_S) + 1):
-        live = [u for u in servers if u not in refused]
+        live = [u for u in servers if _osm_refused_until.get(u, 0.0) <= now]
         if not live:
             break
         url = live[attempt % len(live)]
@@ -277,12 +318,15 @@ def fetch_osm(lat: float, lng: float) -> list[dict] | None:
         host = url.split("/")[2] if "//" in url else url
         whys.append(f"{host}: {why}")
         if outcome == "refused":
-            refused.add(url)
+            _osm_refused_until[url] = now + OSM_REFUSED_S
+            log.warning(f"    Overpass: {host} refuses this app ({why}) — not asked again in "
+                        "this run. If it goes on, put another server in OVERPASS_URL")
             continue
         if attempt < len(OSM_BACKOFF_S):
             time.sleep(OSM_BACKOFF_S[attempt])
     _osm_fails_in_row += 1
-    log.warning("    Overpass: no answer (" + "; ".join(whys[-4:]) + ")")
+    log.warning("    Overpass: no answer (" + ("; ".join(whys[-4:]) or "every server refuses")
+                + ")")
     if _osm_fails_in_row >= OSM_PAUSE_AFTER:
         _osm_paused_until = time.monotonic() + OSM_PAUSE_S
         log.warning(f"    Overpass: {_osm_fails_in_row} points in a row without an answer — "
@@ -420,8 +464,28 @@ def classify_flood(payload: dict) -> tuple[bool | None, str]:
 _flood_layers_checked: tuple[bool, str] | None = None
 
 
+def layer_page(r) -> dict:
+    """A map layer's description from its page's response. Raises when the
+    server didn't really answer — an HTTP error, or an ArcGIS error of its own
+    (5xx, 429) inside a 200 — so that isn't taken for a missing layer."""
+    if r.status_code != 200:
+        raise FloodServiceError(f"flood service HTTP {r.status_code}")
+    meta = r.json()
+    if not isinstance(meta, dict):
+        return {}
+    code = (meta.get("error") or {}).get("code") if isinstance(meta.get("error"), dict) else None
+    if isinstance(code, int) and (code >= 500 or code == 429):
+        raise FloodServiceError(f"flood service error {code}")
+    return meta
+
+
+class FloodServiceError(RuntimeError):
+    """The flood map answered with an error that may pass."""
+
+
 def flood_layers_usable() -> tuple[bool, str]:
-    """Check once per process that FLOOD_LAYER_IDS name area layers.
+    """Check once per process that FLOOD_LAYER_IDS name area layers (again
+    each time until the map service has answered).
 
     identify with zero tolerance only ever hits a point inside a polygon or on
     a raster cell. Pointed at a line layer (a flood *line*) or a layer id that
@@ -437,12 +501,15 @@ def flood_layers_usable() -> tuple[bool, str]:
         try:
             r = requests.get(f"{base}/{layer_id}", params={"f": "json"}, timeout=20,
                              headers={"User-Agent": USER_AGENT})
-            meta = r.json() if r.status_code == 200 else {}
+            meta = layer_page(r)
+        except FloodServiceError as e:
+            return False, str(e)
         except Exception as e:
             # Unreachable now — say so for this call, but try again next time.
             return False, f"flood service unreachable ({type(e).__name__})"
         if not meta.get("name") or "error" in meta:
-            verdict = (False, f"flood layer {layer_id} not found — check FLOOD_LAYER_IDS")
+            verdict = (False, f"flood layer {layer_id} isn't on the map service — "
+                              f"check FLOOD_LAYER_IDS")
             break
         geom = meta.get("geometryType") or ""
         if geom and geom != "esriGeometryPolygon":
@@ -465,6 +532,45 @@ def check_flood(lat: float, lng: float) -> tuple[bool | None, str]:
         return classify_flood(r.json())
     except Exception as e:
         return None, f"flood service unreachable ({type(e).__name__})"
+
+
+# After this many points in a row the flood map didn't answer, it is left alone
+# for OSM_PAUSE_S, as Overpass is: each try can wait 20 s.
+FLOOD_PAUSE_AFTER = 3
+_flood_fails: dict[str, int] = {}
+_flood_paused_until: dict[str, float] = {}
+
+
+def flood_unanswered(flood, detail: str | None) -> bool:
+    """Whether an unknown flood answer is only the map service not answering
+    (worth asking again), not a vague address or a wrong layer id."""
+    return flood is None and (detail or "").startswith("flood service ")
+
+
+def flood_paused(market: str = "sk") -> bool:
+    return time.monotonic() < _flood_paused_until.get(market, 0.0)
+
+
+def ask_flood(lat: float, lng: float, market: str = "sk") -> tuple[bool | None, str]:
+    """The market's flood map at a point, with a pause after several points in
+    a row without an answer."""
+    if flood_paused(market):
+        return None, "flood service unreachable (paused)"
+    if market == "sk":
+        flood, detail = check_flood(lat, lng)
+    else:
+        from modules import risk_data_cz
+        flood, detail = risk_data_cz.check_flood(lat, lng)
+    if not flood_unanswered(flood, detail):
+        _flood_fails[market] = 0
+        return flood, detail
+    _flood_fails[market] = _flood_fails.get(market, 0) + 1
+    if _flood_fails[market] >= FLOOD_PAUSE_AFTER:
+        _flood_paused_until[market] = time.monotonic() + OSM_PAUSE_S
+        log.warning(f"    Flood map ({market}): {_flood_fails[market]} points in a row without "
+                    f"an answer ({detail}) — pausing it for {OSM_PAUSE_S // 60} min; those "
+                    "points are tried again on the next run")
+    return flood, detail
 
 
 # ── All together ─────────────────────────────────────────────────────────────
@@ -499,11 +605,9 @@ def assess(lat: float, lng: float, precision: str = "address",
     else:
         out.update(construction=None, construction_detail="OSM unreachable",
                    noise=None, noise_detail="OSM unreachable")
-    if market == "sk":
-        flood, flood_detail = check_flood(lat, lng)
-    else:
+    flood, flood_detail = ask_flood(lat, lng, market)
+    if market != "sk":
         from modules import risk_data_cz
-        flood, flood_detail = risk_data_cz.check_flood(lat, lng)
         out.update(risk_data_cz.refine_noise(lat, lng, out))
     out.update(flood=flood, flood_detail=flood_detail)
     return out

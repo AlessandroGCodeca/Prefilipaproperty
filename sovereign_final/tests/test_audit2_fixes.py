@@ -332,9 +332,9 @@ def test_a_town_named_after_another_okres_town(tmp_path, no_medians):
                  "okres,Benešov,62000,2026,test\nokres,Děčín,30000,2026,test\n",
                  encoding="utf-8")
     rpcz.load_medians(str(f))
-    assert rpcz.okres_for_district("Benešov nad Ploučnicí") is None
+    assert rpcz.okres_for_district("Benešov nad Ploučnicí") == "Děčín"
     assert rpcz.okres_for_district("Benešov nad Ploučnicí, okres Děčín") == "Děčín"
-    assert rpcz.okres_for_district("Teplice nad Metují") is None
+    assert rpcz.okres_for_district("Teplice nad Metují") == "Náchod"
     assert rpcz.okres_for_district("Benešov") == "Benešov"
     assert rpcz.okres_for_district("Ústí nad Labem") == "Ústí nad Labem"
     r = fin.analyse(2_400_000, 60, "Benešov nad Ploučnicí", rent_override=12_000, market="cz")

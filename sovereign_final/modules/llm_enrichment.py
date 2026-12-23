@@ -107,6 +107,62 @@ def _answer(message) -> dict | None:
     return json.loads(text) if text else None
 
 
+# How the calls since reset_errors() went: an account Claude refuses (a bad
+# key, no credit) or a dead connection fails every request alike, so a list of
+# reads stops there instead of failing one by one for hours.
+CONNECTION_FAILS_MAX = 3
+_last_error = ""                # the last failed call; "" when there was none
+_outage = ""                    # why asking on is pointless; "" while it isn't
+_connection_fails = 0           # in a row
+
+
+class ClaudeUnavailable(RuntimeError):
+    """A step sent its reads to Claude and got no answer to any of them."""
+
+
+def reset_errors() -> None:
+    global _last_error, _outage, _connection_fails
+    _last_error, _outage, _connection_fails = "", "", 0
+
+
+def outage() -> str:
+    """Why asking Claude on is pointless ("" when it isn't)."""
+    return _outage
+
+
+def _account_refused(e: Exception) -> bool:
+    """A refusal that will meet every request: the key, its permission or
+    the account's credit."""
+    status = getattr(e, "status_code", None)
+    return status in (401, 402, 403) or (
+        status == 400 and "credit balance" in str(e).lower())
+
+
+def _note_error(e: Exception) -> None:
+    global _last_error, _outage, _connection_fails
+    _last_error = type(e).__name__
+    # The SDK's APIConnectionError (and its timeout) carries no status code.
+    no_connection = "Connection" in _last_error or "Timeout" in _last_error
+    _connection_fails = _connection_fails + 1 if no_connection else 0
+    if _account_refused(e):
+        _outage = f"{_last_error}: the key was refused or the account has no credit"
+    elif _connection_fails >= CONNECTION_FAILS_MAX:
+        _outage = f"{_last_error}: no connection to Claude"
+
+
+def check_answered(sent: int, answered: int) -> None:
+    """Raise ClaudeUnavailable when a step's reads all failed: refused by the
+    account, or at least 3 of them. (A read Claude answered with nothing
+    usable is no failure.)"""
+    if answered or not _last_error:
+        return
+    if _outage or sent >= CONNECTION_FAILS_MAX:
+        raise ClaudeUnavailable(
+            f"Claude answered none of {sent} reads ({_outage or _last_error}): they are asked "
+            f"again on the next run. Check the connection, ANTHROPIC_API_KEY and the "
+            f"account's credit")
+
+
 def _ask_json(system: str, user: str, schema: dict, *, model: str = ANTHROPIC_MODEL_BULK,
               effort: str = "low", max_tokens: int = 4096,
               fallbacks: bool = False) -> dict | None:
@@ -127,6 +183,13 @@ def _ask_json(system: str, user: str, schema: dict, *, model: str = ANTHROPIC_MO
                 **kwargs, betas=["server-side-fallback-2026-07-01"], fallbacks="default")
         else:
             resp = client.messages.create(**kwargs)
+    except Exception as e:
+        _note_error(e)
+        log.warning(f"    ↳ llm_enrichment call failed: {type(e).__name__}")
+        return None
+    global _connection_fails
+    _connection_fails = 0
+    try:
         return _answer(resp)
     except Exception as e:
         # Never surface the key or raw client internals; a one-line note is enough.
@@ -138,11 +201,67 @@ def _ask_json(system: str, user: str, schema: dict, *, model: str = ANTHROPIC_MO
 BATCH_POLL_S = 20
 # How long a cancelled batch gets to wind down before its answers are read.
 BATCH_CANCEL_WAIT_S = 120
+# Tries at downloading an ended batch's answers, BATCH_POLL_S apart.
+BATCH_READ_TRIES = 3
 _sleep, _clock = time.sleep, time.monotonic       # replaced in tests
 
 
 def _ask_each(requests: list[dict]) -> list:
-    return [_ask_json(**r) for r in requests]
+    """One call each — until the account is refused or the connection is dead:
+    the rest are then None, as failed calls are."""
+    answers: list = []
+    for r in requests:
+        answers.append(_ask_json(**r))
+        if _outage:
+            left = len(requests) - len(answers)
+            if left:
+                log.warning(f"    ↳ {left} more reads not sent ({_outage})")
+            return answers + [None] * left
+    return answers
+
+
+def _wait_for_batch(client, batch_id: str, status: str, deadline: float) -> bool:
+    """Wait until the batch has ended; at `deadline`, cancel it and give it
+    BATCH_CANCEL_WAIT_S to wind down. A check that fails (the computer slept,
+    the network blipped) is made again: the batch goes on, and is billed,
+    whether or not anybody asks after it. False when it never ended."""
+    cancelled = overdue = False
+    while status != "ended":
+        now = _clock()
+        if now >= deadline:
+            if overdue:
+                return False
+            overdue, deadline = True, now + BATCH_CANCEL_WAIT_S
+        if overdue and not cancelled:
+            try:
+                client.messages.batches.cancel(batch_id)
+                cancelled = True
+            except Exception as e:      # tried again; or it has ended meanwhile
+                log.warning(f"    ↳ batch not cancelled ({type(e).__name__})")
+        _sleep(min(BATCH_POLL_S, max(deadline - now, 1)))
+        try:
+            status = client.messages.batches.retrieve(batch_id).processing_status
+        except Exception as e:
+            log.warning(f"    ↳ batch check failed ({type(e).__name__})")
+            if _account_refused(e):
+                return False
+    return True
+
+
+def _read_batch(client, batch_id: str, requests: list[dict], answers: list, again: set) -> None:
+    """Put the batch's answers in `answers` and take them out of `again`."""
+    for item in client.messages.batches.results(batch_id):
+        i = int(item.custom_id[1:])
+        if item.result.type != "succeeded":
+            continue                                   # asked again on its own
+        message = item.result.message
+        if message.stop_reason == "refusal" and requests[i].get("fallbacks"):
+            continue                                   # likewise, with its fallback
+        try:
+            answers[i] = _answer(message)
+        except ValueError:
+            continue
+        again.discard(i)
 
 
 def ask_json_many(requests: list[dict], batch: bool = True) -> list:
@@ -157,6 +276,7 @@ def ask_json_many(requests: list[dict], batch: bool = True) -> list:
     client = _get_client()
     if client is None:
         return [None] * len(requests)
+    reset_errors()
     if not (batch and ANTHROPIC_BATCH) or len(requests) < max(ANTHROPIC_BATCH_MIN, 1):
         return _ask_each(requests)
     began = _clock()
@@ -167,37 +287,28 @@ def ask_json_many(requests: list[dict], batch: bool = True) -> list:
                                r.get("model", ANTHROPIC_MODEL_BULK), r.get("effort", "low"),
                                r.get("max_tokens", 4096))}
             for i, r in enumerate(requests)])
-        deadline = began + ANTHROPIC_BATCH_WAIT_MIN * 60
-        status = made.processing_status
-        cancelled = False
-        while status != "ended":
-            now = _clock()
-            if not cancelled and now >= deadline:
-                client.messages.batches.cancel(made.id)
-                cancelled, deadline = True, now + BATCH_CANCEL_WAIT_S
-            elif cancelled and now >= deadline:
-                raise TimeoutError("the cancelled batch didn't wind down")
-            _sleep(min(BATCH_POLL_S, max(deadline - now, 1)))
-            status = client.messages.batches.retrieve(made.id).processing_status
-        answers: list = [None] * len(requests)
-        again = set(range(len(requests)))
-        for item in client.messages.batches.results(made.id):
-            i = int(item.custom_id[1:])
-            if item.result.type != "succeeded":
-                continue                                   # asked again below
-            message = item.result.message
-            if message.stop_reason == "refusal" and requests[i].get("fallbacks"):
-                continue                                   # with its fallback, below
-            try:
-                answers[i] = _answer(message)
-            except ValueError:
-                continue
-            again.discard(i)
     except Exception as e:
         log.warning(f"    ↳ batch failed ({type(e).__name__}): asking one by one")
         return _ask_each(requests)
-    for i in sorted(again):
-        answers[i] = _ask_json(**requests[i])
+    # From here on the batch is paid for: its answers are read whatever
+    # happens, and only what it didn't answer is asked again at full price.
+    ended = _wait_for_batch(client, made.id, made.processing_status,
+                            began + ANTHROPIC_BATCH_WAIT_MIN * 60)
+    if not ended:
+        log.warning("    ↳ the batch could not be followed to its end")
+    answers: list = [None] * len(requests)
+    again = set(range(len(requests)))
+    for attempt in range(BATCH_READ_TRIES if ended else 1):
+        try:
+            _read_batch(client, made.id, requests, answers, again)
+            break
+        except Exception as e:
+            log.warning(f"    ↳ batch answers not read ({type(e).__name__})")
+            if ended and attempt + 1 < BATCH_READ_TRIES:
+                _sleep(BATCH_POLL_S)
+    rest = sorted(again)
+    for i, answer in zip(rest, _ask_each([requests[i] for i in rest])):
+        answers[i] = answer
     took = (_clock() - began) / 60
     log.info(f"    ↳ batch of {len(requests)} at half price: {len(requests) - len(again)} "
              f"answered in {took:.0f} min"
@@ -388,7 +499,8 @@ _LV_SYSTEM_CZ = (
     "not burdens on it. A zástavní právo, or a zákaz zcizení nebo zatížení, in "
     "favour of a recognised bank or stavební spořitelna is normal for a mortgaged "
     "flat and is LOW risk. A zástavní právo in favour of a private person or "
-    "company, an exekuce, an insolvence / úpadek, a výkon rozhodnutí, or a "
+    "company, an exekuce, an insolvence / úpadek, a výkon rozhodnutí, a zahájení "
+    "výkonu zástavního práva (the pledgee, a bank too, is selling the flat), or a "
     "poznámka spornosti / soudní spor is HIGH risk. So is a věcné břemeno "
     "(služebnost) giving someone a lifetime right to use or live in the flat "
     "(doživotní užívání, výměnek), and a předkupní právo held by a private person "

@@ -57,7 +57,8 @@ def test_one_dropped_connection_among_404s_is_not_blamed_on_the_site(monkeypatch
 
 
 def test_a_later_candidate_that_works_is_still_picked(monkeypatch):
-    _answer(monkeypatch, (0, ""), (404, ""), (200, PAGE))
+    # The first URL is asked twice before the outdated ones get their turn.
+    _answer(monkeypatch, (0, ""), (0, ""), (404, ""), (200, PAGE))
     monkeypatch.setattr(t, "_extract_listing_links", lambda html: ["https://x/a-r123456.html"])
     assert t._detect_search_url(None) == t.SEARCH_URL_CANDIDATES[2]
 

@@ -44,7 +44,9 @@ from database import (
     queue_lv_check,
 )
 from kataster_scraper import enrich_parcel, enrich_lv, parcel_at, fold
-from modules.lv_screen import screen_lv, describe, part_c_start, unrecognised_entries
+from modules.lv_screen import (
+    screen_lv, describe, has_part_c, lists_no_flat, says_cooperative, unrecognised_entries,
+)
 from engine.regional_prices import kraj_for_district
 from modules.llm_enrichment import (
     is_enabled as claude_enabled, analyze_lv as claude_analyze_lv,
@@ -98,13 +100,6 @@ def _flat_numbers(lv_text) -> set:
 
 
 # ── Cadastre lookups (unofficial scraper — no API/key exists) ────────────────
-def _has_part_c(text: str) -> bool:
-    """The text has a part C heading: one modules/lv_screen.part_c_start
-    knows ("C. ŤARCHY" too), or a bare "ČASŤ C"."""
-    return part_c_start(text) is not None or bool(
-        re.search(r"(?<!\w)cast\s*c(?!\w)", fold(text)))
-
-
 def check_flat_lv(area, lv_no, refresh: bool = False) -> dict:
     """Screen the flat's OWN LV — the only check that can PASS or REJECT.
     refresh=True reads the cadastre now instead of a cached copy (up to
@@ -114,7 +109,7 @@ def check_flat_lv(area, lv_no, refresh: bool = False) -> dict:
               else enrich_lv(str(area), str(lv_no)))
     if result["status"] != "OK" or not result.get("lv_text"):
         return _unverified(f"LV {lv_no} lookup {result['status'].lower()}: "
-                           f"{result['detail']}")
+                           f"{result['detail']}", lookup_failed=result["status"] == "ERROR")
     text = result["lv_text"]
     decision = _parse_lv(text)
     if decision["status"] == "PASS":
@@ -127,19 +122,27 @@ def check_flat_lv(area, lv_no, refresh: bool = False) -> dict:
                 f"LV {lv_no}: the cadastre report is longer than {LV_TEXT_MAX_CHARS:,} "
                 f"characters and was cut — part C (ťarchy) may be missing. Read the full "
                 f"LV on the cadastre before relying on it.")
-        if not _has_part_c(text):
+        if not has_part_c(text):
             return _unverified(
                 f"LV {lv_no}: the cadastre's answer has no part C ('ČASŤ C: ŤARCHY') — "
                 f"not a readable LV (an error or maintenance page?), so its "
                 f"encumbrances weren't read.")
-        # Nothing the rules know blocks — but part C may hold an entry worded
+        if lists_no_flat(text):
+            # The land's or the building's LV, sent or typed for the flat's:
+            # clean or not, it says nothing about the flat.
+            return _unverified(
+                f"LV {lv_no}: part A lists no flat, so this is the land's or the building's "
+                f"LV, not the flat's own. {_VERIFY_HINT}")
+        # Nothing the rules know blocks — but part C, or a note under an owner
+        # in part B, may hold an entry worded
         # in a way no rule names. The screen can't call that clean: Claude
         # reads it when a key is set (_decide_lv), otherwise you do.
         unknown = unrecognised_entries(text)
         if unknown:
             shown = "; ".join(f"“{u[:70]}”" for u in unknown[:3])
             return _unverified(
-                f"LV {lv_no}: nothing the screen knows blocks, but part C holds "
+                f"LV {lv_no}: nothing the screen knows blocks, but part C (or a note under "
+                f"an owner in part B) holds "
                 f"{len(unknown)} entr{'y' if len(unknown) == 1 else 'ies'} it has no rule "
                 f"for ({shown}) — read part C before relying on this title.",
                 raw=text, unknown_entries=unknown,
@@ -187,12 +190,13 @@ def check_plot(row: dict) -> dict:
         if row.get("coords_source") != "listing" or row.get("lat") is None:
             return _unverified(
                 "No title deed read — the listing has no map pin of its own "
-                f"to find its building by. {_VERIFY_HINT}")
+                f"to find its building by. {_VERIFY_HINT}", no_pin=True)
         found = parcel_at(row["lat"], row["lng"])
         if found["status"] != "OK":
             return _unverified(
                 f"No title deed read — building lookup "
-                f"{found['status'].lower()}: {found['detail']}. {_VERIFY_HINT}")
+                f"{found['status'].lower()}: {found['detail']}. {_VERIFY_HINT}",
+                lookup_failed=found["status"] == "ERROR")
         parcel = found["parcel"]
         ku = parcel.get("cadastral_unit") or {}
         if not _pin_matches_listing(parcel, row.get("district") or ""):
@@ -233,8 +237,7 @@ def check_plot(row: dict) -> dict:
 # družstevného do osobného", "nie je družstevný", nor Družstevná ulica.
 _COOP_SK_RE = re.compile(
     r"vlastnictv\w*\s*:?\s*druzstev|"
-    r"(?<!povodne )(?<!byvaly )(?<!byvalo )(?<!z )(?<!nie je )(?<!nie )(?<!ul\. )(?<!ul\.)"
-    r"(?<!ulica )(?<!ulici )(?<!\w)druzstevn\w*(?!\w)(?!\s+ulic)(?!\s*\d)|"
+    r"(?<!\w)(druzstevn\w*)(?!\w)(?!\s+ulic)(?!\s*\d)|"      # denied: says_cooperative
     r"(?<!\w)clensk\w*\s+(?:prav|podiel)\w*|podiel\w*\s+v\s+(?:bytov\w*\s+)?druzstv")
 _OWNERSHIP_SK_RE = re.compile(r"vlastnictv\w*\s*:\s*([a-z]+)")
 
@@ -245,7 +248,7 @@ def is_cooperative_sk(text: str) -> bool:
     m = _OWNERSHIP_SK_RE.search(folded)
     if m:
         return m.group(1).startswith("druzstev")
-    return bool(_COOP_SK_RE.search(folded))
+    return says_cooperative(folded, _COOP_SK_RE)
 
 
 COOP_SK_NOTE = ("Cooperative flat (družstevný byt): no LV of its own — the cooperative owns "
@@ -279,9 +282,16 @@ def check_listing(row: dict, refresh: bool = False) -> dict:
         if not area:
             return _unverified(f"Flat LV {row['lv_number']} is set but its "
                                f"katastrálne územie is unknown — add it on the card.")
-        if refresh:
-            return check_flat_lv(area, row["lv_number"], refresh=True)
-        return check_flat_lv(area, row["lv_number"])
+        result = (check_flat_lv(area, row["lv_number"], refresh=True) if refresh
+                  else check_flat_lv(area, row["lv_number"]))
+        if (str(row["lv_number"]).strip() == str(row.get("plot_lv_number") or "").strip()
+                and lists_no_flat(result.get("raw"))):
+            # The plot's own number, which the card shows beside the box: a
+            # lien on the land rejects no flat either.
+            return _unverified(
+                f"LV {row['lv_number']} is the building plot's LV (part A lists no flat), "
+                f"not the flat's own. {_VERIFY_HINT}")
+        return result
     return check_plot(row)
 
 
@@ -306,6 +316,16 @@ def _wants_claude(api_result: dict) -> bool:
     unknown = api_result.get("unknown_entries") or []
     return bool(api_result.get("raw")) and not (
         api_result.get("status") == "UNVERIFIED" and not unknown)
+
+
+def _not_sent(entries: list, raw: str, market: str) -> bool:
+    """One of the deed's unknown entries is missing from the text Claude was
+    sent (parts A and B of a long deed are shortened)."""
+    def flat(t):
+        return re.sub(r"\s+", " ", t)
+    whole = flat(raw)
+    sent = flat(lv_text_for_claude(raw, market=market)[0])
+    return any(e in whole and e not in sent for e in entries)
 
 
 _ASK = object()          # _decide_lv: no read given, ask Claude now
@@ -384,6 +404,9 @@ def _decide_lv(api_result: dict, analysis=_ASK) -> dict:
     elif unknown and not saw_whole_lv:
         # Claude may not have seen the entry the screen has no rule for.
         return api_result
+    elif unknown and _not_sent(unknown, str(raw), "cz" if cz else "sk"):
+        # A note under an owner, in the part B that a long deed is sent without.
+        return api_result
     else:
         decided.update({
             "status": "PASS",
@@ -412,11 +435,24 @@ def _check(row: dict, refresh: bool = False) -> dict:
     return result
 
 
+def _stays_rejected(row: dict, result: dict) -> bool:
+    """The cadastre couldn't be read, and the flat was REJECTED on this very
+    LV: nothing new was learned, so what was found there still stands."""
+    said = re.match(r"LV (\S+?):", row.get("lv_detail") or "")
+    return bool(result.get("lookup_failed") and row.get("lv_status") == "REJECTED"
+                and row.get("lv_number")
+                and (not said or said.group(1) == str(row["lv_number"])))
+
+
 def _check_and_store(row: dict, module: str = "debt_bot", refresh: bool = False,
                      checked: dict | None = None, analysis=_ASK) -> dict:
     """Check a listing's LV, let Claude decide, store the verdict. `checked`
     and `analysis`: the check and Claude's read, when done already."""
     result = checked if checked is not None else _check(row, refresh)
+    if _stays_rejected(row, result):
+        return {**result, "status": "REJECT",
+                "detail": f"couldn't be re-checked now ({result['detail']}) — the rejection "
+                          f"stays: {row.get('lv_detail') or 'see the REJECTED tab'}"}
     # Claude-authoritative refinement (no-op when disabled / not the flat's LV).
     result = _decide_lv(result, analysis)
     # Every check replaces the last one's Claude read: one that Claude did not
@@ -431,6 +467,28 @@ def _check_and_store(row: dict, module: str = "debt_bot", refresh: bool = False,
                   result.get("flag", "DEBT_FLAG"), result.get("detail", ""),
                   module=module, soft_flags=soft or None)
     return result
+
+
+def _as_it_is_now(row: dict) -> dict | None:
+    """The row as stored now — an LV number typed in since the run began — or
+    None when someone checked it since (RE-VERIFY LV on its card)."""
+    now = get_lv_row(row["id"]) if "lv_checked_at" in row else None
+    if not now:
+        return row
+    if now["lv_checked_at"] and now["lv_checked_at"] != row["lv_checked_at"]:
+        return None
+    return now
+
+
+def _inputs(row: dict | None) -> tuple:
+    """What a stored verdict rests on: a change means the check is stale."""
+    if not row:
+        return ()
+    pasted = None
+    if row.get("market") == "cz":
+        from database import get_lv_document_date
+        pasted = get_lv_document_date(row["id"])
+    return (row.get("lv_checked_at"), row.get("lv_number"), row.get("cadastral_area"), pasted)
 
 
 def run_debt_filter(progress_callback=None, market: str | None = None,
@@ -459,16 +517,30 @@ def run_debt_filter(progress_callback=None, market: str | None = None,
         return 0, 0, 0
 
     log.info(f"🔒 Running LV debt filter on {len(pending)} listings...")
-    passed = rejected = unverified = plots = 0
+    passed = rejected = unverified = plots = no_pin = failed = 0
 
     checks, reads = [None] * len(pending), [_ASK] * len(pending)
+    skip, basis = set(), [()] * len(pending)
     if batch and claude_enabled():
         for i, row in enumerate(pending):
             if progress_callback:
                 progress_callback(i + 1, len(pending), (row.get("address_raw") or "")[:55])
+            row = _as_it_is_now(row)
+            if row is None:
+                skip.add(i)
+                continue
+            pending[i] = row
             again = (row.get("lv_status") or "") in ("PASS", "CLEAN")
-            checks[i] = _check(row, refresh=again)
-        need = [i for i, c in enumerate(checks) if _wants_claude(c)]
+            try:
+                checks[i] = _check(row, refresh=again)
+            except Exception as e:
+                # The loop below takes this one by itself: raised here, it lost
+                # every verdict already read.
+                log.warning(f"  ⚠️  LV check of {row['id']}: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            found = checks[i].get("parcel")
+            basis[i] = _inputs({**row, "cadastral_area": found["cadastral_area"]} if found else row)
+        need = [i for i, c in enumerate(checks) if c is not None and _wants_claude(c)]
         asks = [lv_request(str(checks[i]["raw"]),
                            "cz" if checks[i].get("market") == "cz" else "sk") for i in need]
         for i, read in zip(need, ask_json_many(asks)):
@@ -476,8 +548,19 @@ def run_debt_filter(progress_callback=None, market: str | None = None,
 
     for i, row in enumerate(pending):
         addr = (row.get("address_raw") or "")[:55]
-        if progress_callback and checks[i] is None:
+        if progress_callback and checks[i] is None and i not in skip:
             progress_callback(i + 1, len(pending), addr)
+        # The batch may take 20 minutes, a long run hours: a verdict the owner
+        # got meanwhile, or a number typed in, is newer than this one.
+        if checks[i] is None and i not in skip:
+            row = _as_it_is_now(row)
+        elif i not in skip and basis[i]:
+            stored = get_lv_row(row["id"]) if "lv_checked_at" in row else None
+            if stored and _inputs(stored) != basis[i]:
+                row = None
+        if row is None or i in skip:
+            log.info(f"  ↷ {addr} — checked or changed on its card meanwhile; left as it is")
+            continue
 
         # A PASS due again is read from the cadastre itself: the cached copy
         # is the deed as it was when the tick was given.
@@ -495,13 +578,17 @@ def run_debt_filter(progress_callback=None, market: str | None = None,
             unverified += 1
             if result.get("parcel"):
                 plots += 1
+            no_pin += bool(result.get("no_pin"))
+            failed += bool(result.get("lookup_failed"))
 
         # No pause needed here — kataster_scraper throttles its own requests
         # (CADASTRAL_DELAY_SEC) and cache hits shouldn't wait at all.
 
     if unverified:
         log.warning(f"  ⚠️  {unverified} UNVERIFIED — no LV of the flat itself was read "
-                    f"({plots} building plot(s) found from map pins). Enter a flat's "
+                    f"({plots} building plot(s) found from map pins; {no_pin} without a map "
+                    f"pin from the portal, so no building looked up; {failed} lookup(s) "
+                    f"failed). Enter a flat's "
                     f"LV number on its card to verify it.")
     log.info(f"✅ LV filter complete. Clean: {passed} | Rejected: {rejected} | "
              f"Unverified: {unverified}")
@@ -514,11 +601,16 @@ def reverify(listing_id: str, lv_number: str | None = None,
     after entering the flat's own LV number (and its katastrálne územie).
     lv_number=None keeps the stored one; "" clears it. The flat's own LV is
     read from the cadastre, not the cache (run_debt_filter keeps the cache)."""
+    before = get_lv_row(listing_id)
     if lv_number is not None:
         set_flat_lv(listing_id, lv_number, cadastral_area)
     row = get_lv_row(listing_id)
     if not row:
         return {"status": "ERROR", "detail": "Not found"}
+    if (before or {}).get("lv_number") != row["lv_number"] or \
+            (before or {}).get("cadastral_area") != row["cadastral_area"]:
+        # Another deed: a rejection made on the old one doesn't speak for it.
+        row = {**row, "lv_status": None}
     return _check_and_store(row, module="debt_bot_reverify", refresh=True)
 
 

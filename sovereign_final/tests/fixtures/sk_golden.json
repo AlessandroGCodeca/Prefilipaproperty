@@ -26,7 +26,7 @@
   "max_price_yellow": 187000.0,
   "stress_surplus_sro": -531.41,
   "stress_ratio_sro": 0.5401,
-  "irr_sro": 0.023,
+  "irr_sro": 0.0239,
   "irr_personal": 0.0768,
   "floor": 1867.5,
   "ceiling": 14940.0
@@ -58,7 +58,7 @@
   "max_price_yellow": 198500.0,
   "stress_surplus_sro": -375.78,
   "stress_ratio_sro": 0.638,
-  "irr_sro": 0.0378,
+  "irr_sro": 0.0383,
   "irr_personal": 0.0948,
   "floor": 1842.5,
   "ceiling": 14740.0
@@ -90,7 +90,7 @@
   "max_price_yellow": 257000.0,
   "stress_surplus_sro": -587.66,
   "stress_ratio_sro": 0.6034,
-  "irr_sro": 0.036,
+  "irr_sro": 0.0366,
   "irr_personal": 0.0839,
   "floor": 1986.5,
   "ceiling": 15892.0
@@ -186,7 +186,7 @@
   "max_price_yellow": 97000.0,
   "stress_surplus_sro": -229.8,
   "stress_ratio_sro": 0.6178,
-  "irr_sro": 0.0219,
+  "irr_sro": 0.0226,
   "irr_personal": 0.1051,
   "floor": 1233.5,
   "ceiling": 9868.0
@@ -218,7 +218,7 @@
   "max_price_yellow": 127000.0,
   "stress_surplus_sro": -187.83,
   "stress_ratio_sro": 0.7419,
-  "irr_sro": 0.0489,
+  "irr_sro": 0.049,
   "irr_personal": 0.1232,
   "floor": 1308.0,
   "ceiling": 10464.0
@@ -282,7 +282,7 @@
   "max_price_yellow": 138000.0,
   "stress_surplus_sro": -265.48,
   "stress_ratio_sro": 0.6815,
-  "irr_sro": 0.0407,
+  "irr_sro": 0.0411,
   "irr_personal": 0.1069,
   "floor": 1180.5,
   "ceiling": 9444.0
@@ -314,7 +314,7 @@
   "max_price_yellow": 94000.0,
   "stress_surplus_sro": -151.13,
   "stress_ratio_sro": 0.7385,
-  "irr_sro": 0.0393,
+  "irr_sro": 0.0395,
   "irr_personal": 0.1326,
   "floor": 813.5,
   "ceiling": 6508.0
@@ -346,7 +346,7 @@
   "max_price_yellow": null,
   "stress_surplus_sro": -310.04,
   "stress_ratio_sro": 0.5356,
-  "irr_sro": 0.0043,
+  "irr_sro": 0.0056,
   "irr_personal": 0.0828,
   "floor": 800.0,
   "ceiling": 20000.0
@@ -378,7 +378,7 @@
   "max_price_yellow": null,
   "stress_surplus_sro": -338.72,
   "stress_ratio_sro": 0.4897,
-  "irr_sro": -0.0046,
+  "irr_sro": -0.003,
   "irr_personal": 0.0739,
   "floor": 800.0,
   "ceiling": 20000.0
@@ -410,7 +410,7 @@
   "max_price_yellow": 178000.0,
   "stress_surplus_sro": -578.08,
   "stress_ratio_sro": 0.4864,
-  "irr_sro": 0.0131,
+  "irr_sro": 0.0144,
   "irr_personal": 0.0681,
   "floor": 1413.5,
   "ceiling": 11308.0
@@ -442,7 +442,7 @@
   "max_price_yellow": 152500.0,
   "stress_surplus_sro": -412.3,
   "stress_ratio_sro": 0.5429,
-  "irr_sro": 0.0133,
+  "irr_sro": 0.0145,
   "irr_personal": 0.0772,
   "floor": 1241.5,
   "ceiling": 9932.0
@@ -474,7 +474,7 @@
   "max_price_yellow": 103500.0,
   "stress_surplus_sro": -216.12,
   "stress_ratio_sro": 0.6371,
-  "irr_sro": 0.0192,
+  "irr_sro": 0.02,
   "irr_personal": 0.1074,
   "floor": 1141.0,
   "ceiling": 9128.0

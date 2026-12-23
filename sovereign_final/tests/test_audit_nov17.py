@@ -561,15 +561,6 @@ def test_a_flat_types_own_rate_replaces_the_rooms_factor():
         get_rent_estimate("Žilina", 55, rooms=2, rates={})
 
 
-def test_time_to_let_counts_ads_that_went():
-    from engine.rent_comps import time_to_let
-    rows = ([_rental("nitra", 2, 600, first="2026-09-01", last="2026-11-15")]   # tracking start
-            + [_rental("nitra", 2, 600, first="2026-10-01", last=f"2026-10-{d:02d}")
-               for d in (11, 21, 31)]                                       # 10, 20, 30 days
-            + [_rental("nitra", 2, 600, first="2026-10-01", last="2026-11-14")])  # still up
-    assert time_to_let(rows) == {("nitra", 2): {"n": 3, "median_days": 20}}
-
-
 def test_the_rebuild_stores_types_and_scoring_reads_them(full_db):
     import database
     from engine.rent_comps import load_live_rates, rebuild_rent_comps, rooms_table

@@ -375,11 +375,11 @@ def render() -> SimpleNamespace:
         show_demo  = st.toggle("Demo data (no DB)",   value=False)
 
         from engine.financial import default_ltv as _default_ltv
-        from config import PROPERTIES_OWNED as _OWNED, tax_rules as _tax_rules
+        from config import LTV_RATIO as _LTV, PROPERTIES_OWNED as _OWNED, tax_rules as _tax_rules
         st.markdown(
             f'<div class="muted">Scoring LTV {_default_ltv()*100:.0f}% · '
             f'PROPERTIES_OWNED={_OWNED}'
-            f'{" (3rd+ property → 70% cap)" if _default_ltv() < 0.8 else ""}</div>',
+            f'{" (3rd+ property → 70% cap)" if _default_ltv() < _LTV else ""}</div>',
             unsafe_allow_html=True)
         _tr = _tax_rules()
         st.markdown(f'<div class="muted">Tax rules {_tr["year"]} · checked '

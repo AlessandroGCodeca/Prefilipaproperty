@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 
-from modules.lv_screen import fold
+from modules.lv_screen import fold, opens_with_town
 
 ARES = "https://ares.gov.cz/ekonomicke-subjekty-v-be/rest/ekonomicke-subjekty/{ico}"
 RUZ_IDS = "https://www.registeruz.sk/cruz-public/api/uctovne-jednotky"
@@ -69,6 +69,22 @@ def owner_part(text: str, market: str = "sk") -> str:
     return text[start.start():stop].strip()
 
 
+def _numbered(body: str) -> list[str]:
+    """Part B's entries: "1 Novák Ján, ..." / "2 XYZ s.r.o., ...". Numbers go
+    up; a house number before a town ("Hlavná 12 Nitra") opens none."""
+    cuts, last = [], 0
+    for m in re.finditer(r"(?:^|\s)(\d{1,3})\s+(?=[A-ZÁČĎÉÍĽĹŇÓÔŔŠŤÚÝŽ\[])", body):
+        n = int(m.group(1))
+        if n > last and not (cuts and opens_with_town(body[m.end():m.end() + 90])):
+            cuts.append(m)
+            last = n
+    if not cuts:
+        return [body]
+    ends = [m.start() for m in cuts[1:]] + [len(body)]
+    return [e for e in [body[:cuts[0].start()].strip()] if e] + [
+        body[m.end():end] for m, end in zip(cuts, ends)]
+
+
 def owners(text: str, market: str = "sk") -> list[dict]:
     """[{"name", "ico", "company"}] for each owner the deed names. A name is
     best-effort (the deed's layout varies); an IČO is exact."""
@@ -84,9 +100,9 @@ def owners(text: str, market: str = "sk") -> list[dict]:
     else:
         body = re.sub(r"^ČASŤ\s*B\s*:?\s*(?:VLASTN\w*(?:\s+A\s+INÉ\s+OPRÁVNENÉ\s+OSOBY)?)?", "",
                       part, count=1, flags=re.I)
-        # Slovak entries are numbered: "1 Novák Ján, ..." / "2 XYZ s.r.o., ...".
-        chunks = re.split(r"(?:^|\s)(\d{1,3})\s+(?=[A-ZÁČĎÉÍĽĹŇÓÔŔŠŤÚÝŽ\[])", body)
-        entries = [c for c in chunks if c and not c.isdigit()] if len(chunks) > 1 else [body]
+        # An IČO printed "36 123 456" is one number, not entry no. 456.
+        body = re.sub(r"(I[ČC]O\s*:?\s*\d{2})\s?(\d{3})\s?(\d{3})(?!\d)", r"\1\2\3", body)
+        entries = _numbered(body)
     out, seen = [], set()
     for e in entries:
         e = e.strip()
@@ -95,7 +111,8 @@ def owners(text: str, market: str = "sk") -> list[dict]:
         name = re.split(r",|\s(?:nar\.|r\.\s?č\.|dátum narodenia|Spoluvlastnícky|IČO)", e,
                         maxsplit=1)[0].strip(" ;:")
         name = re.sub(r"^(?:Vlastnické právo|SJM|Spoluvlastnictví)\s+", "", name)
-        if not name or len(name) > 120 or name.lower().startswith(("titul", "poznámka", "iné")):
+        if not name or len(name) > 120 or name.lower().startswith(
+                ("titul", "poznámka", "iné", "spoluvlastníck", "por.")):
             continue
         key = ico or name.lower()
         if key in seen:
@@ -108,11 +125,12 @@ def owners(text: str, market: str = "sk") -> list[dict]:
 def check_company(ico: str, market: str = "sk", get=None) -> dict:
     """{"ico", "name", "status", "warnings": [...], "source"} from the free
     register of the company's country. "warnings" is empty when nothing is
-    wrong; an unreachable register says so in "status"."""
+    wrong; an unreachable register says so in "status", and only "ok" True
+    means the register answered."""
     import requests
     get = get or requests.get
     ico = re.sub(r"\D", "", ico or "")
-    out = {"ico": ico, "name": "", "status": "", "warnings": [], "source": ""}
+    out = {"ico": ico, "name": "", "status": "", "warnings": [], "source": "", "ok": True}
     try:
         if market == "cz":
             out["source"] = "ARES"
@@ -151,6 +169,7 @@ def check_company(ico: str, market: str = "sk", get=None) -> dict:
                 out["warnings"].append(f"Dissolved on {d['datumZrusenia']}.")
             out["status"] = "checked (no insolvency data: search the register by hand)"
     except Exception as e:
+        out["ok"] = False
         out["status"] = f"register not reachable ({type(e).__name__})"
     return out
 

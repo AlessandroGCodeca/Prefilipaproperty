@@ -21,9 +21,11 @@ import sys
 APP_STATE = "CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)"
 
 # app_state keys that are one person's, and become the first admin's when
-# accounts start: the remembered filters (dashboard/filters.py) and the
-# look of the page (dashboard/prefs.py).
-_PERSONAL_KEYS = ("filters_last", "pref_")
+# accounts start: the remembered filters (dashboard/filters.py), the time of
+# the last visit (dashboard/tabs/today.py) and the look of the page
+# (dashboard/prefs.py: every key that starts with this).
+_PERSONAL_KEYS = ("filters_last", "last_visit")
+_PERSONAL_PREFIX = "pref_"
 
 _SAVED_SEARCHES = ("CREATE TABLE IF NOT EXISTS {name} (owner TEXT NOT NULL DEFAULT '', "
                    "name TEXT NOT NULL, filters TEXT NOT NULL, saved_at TEXT NOT NULL, "
@@ -57,9 +59,16 @@ def ensure_saved_searches(conn) -> None:
     had one list (name the key): it gains an owner, "" for those rows.
     Commits the change unless the caller has a transaction open."""
     conn.execute(_SAVED_SEARCHES.format(name="saved_searches"))
-    if "owner" in {r[1] for r in conn.execute("PRAGMA table_info(saved_searches)")}:
+    def done() -> bool:
+        return "owner" in {r[1] for r in conn.execute("PRAGMA table_info(saved_searches)")}
+    if done():
         return
     mine = not conn.in_transaction
+    if mine:
+        conn.execute("BEGIN IMMEDIATE")
+        if done():                      # another process got here first
+            conn.rollback()
+            return
     # SQLite can't change a primary key in place: copy into a new table.
     conn.execute(_SAVED_SEARCHES.format(name="saved_searches_by_owner"))
     conn.execute("INSERT INTO saved_searches_by_owner (owner, name, filters, saved_at) "
@@ -76,9 +85,9 @@ def adopt_unowned(conn, username: str) -> None:
     Copied, not moved: they come back if accounts are ever dropped. Runs in
     the caller's transaction; the caller commits."""
     conn.execute(APP_STATE)
-    rows = conn.execute("SELECT key, value FROM app_state WHERE key = ? OR "
+    rows = conn.execute("SELECT key, value FROM app_state WHERE key IN (?, ?) OR "
                         "(substr(key, 1, ?) = ? AND instr(key, ':') = 0)",
-                        (_PERSONAL_KEYS[0], len(_PERSONAL_KEYS[1]), _PERSONAL_KEYS[1])).fetchall()
+                        (*_PERSONAL_KEYS, len(_PERSONAL_PREFIX), _PERSONAL_PREFIX)).fetchall()
     for k, v in rows:
         conn.execute("INSERT OR IGNORE INTO app_state (key, value) VALUES (?, ?)",
                      (key(k, username), v))
@@ -110,4 +119,5 @@ def ensure_by_user(conn, table: str) -> None:
     accounts, or from the morning run)."""
     cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
     if cols and "by_user" not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN by_user TEXT NOT NULL DEFAULT ''")
+        from database.schema import add_column
+        add_column(conn, table, "by_user", "TEXT NOT NULL DEFAULT ''")

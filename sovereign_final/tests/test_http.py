@@ -146,7 +146,7 @@ def test_the_next_run_tries_directly_again(fallback, monkeypatch):
     _, answers, R = fallback
     answers["x.sk"] = R(429, b"slow down")
     now = [1000.0]
-    monkeypatch.setattr(http.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(http.time, "time", lambda: now[0])
     http.get("https://x.sk/")
     assert http.is_proxied("https://x.sk/")
     now[0] += http.ROUTE_TTL_S + 1

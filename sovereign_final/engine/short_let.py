@@ -16,7 +16,8 @@ Costs by the night: the platform's host fee, cleaning per stay, the local
 tax per guest-night, a manager's share (if you use one), utilities and
 internet you now pay yourself, and the flat's furnishing (spread over five
 years). The building fee, property tax and loan are the same as for a long
-let; income tax is worked out the same way on the larger net.
+let; income tax is worked out the same way (financial.personal_rental_base) on
+the larger net.
 """
 
 from __future__ import annotations
@@ -95,7 +96,8 @@ class ShortLet:
     tax_monthly: float
     surplus_monthly: float
     long_let_surplus: float
-    break_even_occupancy: float    # the occupancy at which it matches the long let
+    # the occupancy at which it matches the long let; None: not even fully booked
+    break_even_occupancy: float | None
 
 
 def scenario(l: dict, manager: bool = False, adr: float | None = None,
@@ -115,6 +117,11 @@ def scenario(l: dict, manager: bool = False, adr: float | None = None,
     ptax = l.get("property_tax_monthly") or financial.property_tax_annual(
         l["price_eur"], size, l.get("district") or "", market=market) / 12
     mortgage = l.get("mortgage_monthly") or 0.0
+    # The personal loan's interest, as analyse() deducts it for the long let.
+    interest = (financial.first_year_amortization(
+        l["price_eur"] * l["ltv_used"], l["mortgage_rate_used"], l["loan_term_years"])[0] * 12
+        if l.get("ltv_used") and l.get("mortgage_rate_used") and l.get("loan_term_years") else 0.0)
+    rules = financial.tax_rules() if market == "sk" else financial.markets.tax_rules(None, market)
 
     def month(o: float) -> tuple[float, float, dict]:
         nights = 365 * o
@@ -125,16 +132,20 @@ def scenario(l: dict, manager: bool = False, adr: float | None = None,
                      manager=gross * (0.20 if manager else c["manager"]),
                      utilities=c["utilities"],
                      furnishing=size * c["furnish_m2"] / FURNISH_YEARS / 12)
-        net = gross - sum(parts.values()) - hoa - ptax
-        rules = financial.tax_rules() if market == "sk" else financial.markets.tax_rules(None, market)
-        tax = financial.calc_income_tax_personal(max(net * 12, 0.0), rules,
+        costs = sum(parts.values()) + hoa + ptax
+        net = gross - costs
+        base = financial.personal_rental_base(
+            rules, noi_annual=net * 12, rent_annual=gross * 12, expenses_annual=costs * 12,
+            interest_annual=interest)
+        tax = financial.calc_income_tax_personal(base, rules,
                                                  financial.other_annual_income(market)) / 12
         return net - tax - mortgage, tax, {**parts, "gross": gross, "nights": nights}
 
     surplus, tax, p = month(occ)
     long_let = l.get("surplus_personal") or 0.0
     lo, hi = 0.0, 1.0                          # occupancy where it matches the long let
-    for _ in range(40):
+    reachable = month(1.0)[0] >= long_let
+    for _ in range(40 if reachable else 0):
         mid = (lo + hi) / 2
         lo, hi = (mid, hi) if month(mid)[0] < long_let else (lo, mid)
     return ShortLet(
@@ -145,7 +156,7 @@ def scenario(l: dict, manager: bool = False, adr: float | None = None,
         furnishing_monthly=round(p["furnishing"], 2), building_monthly=round(hoa + ptax, 2),
         mortgage_monthly=round(mortgage, 2), tax_monthly=round(tax, 2),
         surplus_monthly=round(surplus, 2), long_let_surplus=round(long_let, 2),
-        break_even_occupancy=round(hi, 3))
+        break_even_occupancy=round(hi, 3) if reachable else None)
 
 
 def matches(district: str, market: str = "sk") -> bool:

@@ -66,6 +66,14 @@ def _bank_names() -> tuple:
     return markets.CZ.lv_bank_names
 
 
+# Raised when a change to the rules could change a stored verdict: init_db then
+# sends the Czech ones back to the LV check, which reads the výpis on file
+# again (database.schema._rescreen_lv_cz).
+# 1: a pledgee enforcing its lien is distress; the bank's negative pledges
+#    ("Závazek nezajistit …") are no private lien; a bank named beside a
+#    private creditor clears nothing.
+RULES_VERSION = 1
+
 _RULES = (
     ("exekuce",            "distress",    r"exeku"),
     ("insolvence",         "distress",
@@ -82,6 +90,10 @@ _RULES = (
     ("dražba",             "distress",    r"(?<!\w)drazb\w*|(?<!\w)drazebn\w*"),
     ("zástavní právo z rozhodnutí", "distress",
      r"zastavn\w*\s+prav\w*\s+(?:soudcovsk|z\s+rozhodnut)|soudcovsk\w*\s+zastavn"),
+    # A pledgee has started enforcing its lien ("Zahájení výkonu zástavního
+    # práva"): the flat is on its way to a sale, whichever bank it is.
+    ("výkon zástavního práva", "distress",
+     r"vykon\w*\s+zast(?:avn\w*|\.)\s*pr(?:av\w*|\.)"),
     ("věcné břemeno",      "encumbrance", r"vecn\w*\s+bremen\w*|(?<!\w)sluzebnost\w*"),
     ("předkupní právo",    "encumbrance", r"predkupn\w*\s+prav\w*"),
     ("doživotní užívání",  "encumbrance",
@@ -97,6 +109,12 @@ _RULES = (
     ("plomba",             "encumbrance", r"(?<!\w)plomb\w*|dotcen\w*\s+zmenou\s+prav\w*"),
     ("zajišťovací převod práva", "lien", r"zajistovac\w*\s+prevod\w*\s+prav\w*"),
     ("zákaz zcizení",      "lien",        r"zakaz\w*\s+(?:zciz|zatiz)\w*"),
+    # What a bank has registered with its mortgage since 2014: "Závazek
+    # nezajistit zást. pr. ve výhodnějším pořadí nový dluh", "Závazek
+    # neumožnit zápis nového zást. práva namísto starého".
+    ("závazek k zástavnímu právu", "lien",
+     r"zavaz\w*\s+(?:nezajistit|neumoznit)(?:\s+(?!zast)[\w.]+){0,4}"
+     r"(?:\s+zast(?:avn\w*|\.)\s*pr(?:av\w*|\.))?"),
     ("zástavní právo",     "lien",        r"zastavn\w*\s+prav\w*"),
 )
 
@@ -136,7 +154,9 @@ _BANK_RE = re.compile(
 _NAME_END = re.compile(
     r"[,;(\n\v\u2028•]|(?<!\w)listin\w*|(?<!\w)ico(?!\w)|(?<!\w)rc(?!\w)|(?<!\w)nar\.|(?<!\w)povinnost|"
     r"(?<=\w{3})(?<!ing)(?<!mgr)(?<!dr)\.(?:\s|$)|"
-    r"(?<!\w)na\s+(?:byt|jednotk|nebyt|nemovit|parc|pozem|stavb|podil)"
+    r"(?<!\w)na\s+(?:byt|jednotk|nebyt|nemovit|parc|pozem|stavb|podil)|"
+    # In what capacity: "Novák Petr jako postupník České spořitelny".
+    r"(?<!\w)jako(?!\w)|(?<!\w)(?:postupn|postupitel)|(?<!\w)(?:pravn\w*\s+)?nastupc"
 )
 
 # "Služebnost bytu" / "Věcné břemeno bytu" is a right to live in it. The
@@ -230,6 +250,7 @@ VOCABULARY = Vocabulary(
     reference_before=_REFERENCE_BEFORE, bank_re=_BANK_RE, name_end=_NAME_END,
     tier=_tier, entry_no_re=_ENTRY_NO_CZ_RE, distress_lien_prefix="exeku",
     reference_needs_same_entry=True,
+    pledge_labels=frozenset({"závazek k zástavnímu právu"}),
 )
 _PLOMBA_ONLY = Vocabulary(
     rules=tuple((label, kind, re.compile(pat)) for label, kind, pat in _RULES

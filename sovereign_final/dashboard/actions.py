@@ -75,7 +75,7 @@ try:
     n = getattr(mod, {func!r})(**json.loads({_json.dumps(kwargs)!r}))
     print(json.dumps({{"ok": True, "n": n}}))
 except Exception as e:
-    print(json.dumps({{"ok": False, "error": str(e)}}))
+    print(json.dumps({{"ok": False, "error": str(e) or type(e).__name__}}))
 """
     try:
         out, err = run_killing_tree([sys.executable, "-c", wrapper], SCRAPER_TIMEOUT_S)
@@ -89,11 +89,11 @@ except Exception as e:
             data = _json.loads(line)
             if data.get("ok"):
                 return data["n"], "", False
-            return None, data.get("error", "Unknown error"), False
+            return None, redact(data.get("error", "Unknown error")), False
         except Exception:
             continue
     stderr = proc.stderr.strip()
-    return None, stderr or "Scraper produced no output", False
+    return None, redact(stderr) or "Scraper produced no output", False
 
 
 def _run_scraper_subprocess(script_name: str) -> tuple[int, str, bool]:

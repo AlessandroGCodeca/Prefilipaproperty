@@ -77,7 +77,9 @@ class TestRegistry:
 # minimum tax and depreciation — which moved its tax, surplus, stress test
 # and IRR and nothing else; and, from the same audit's finding 10, every
 # municipality's okres: Šurany now has Nitriansky kraj's median and rent
-# instead of none, and "Staré Mesto, Košice" Košice I's rent, not Košice II's)
+# instead of none, and "Staré Mesto, Košice" Košice I's rent, not Košice II's;
+# and the s.r.o.'s IRR alone, December 2026: a loss in the year of the sale
+# lowers the gain it is taxed on)
 def _golden():
     with open(os.path.join(HERE, "fixtures", "sk_golden.json"), encoding="utf-8") as f:
         return json.load(f)

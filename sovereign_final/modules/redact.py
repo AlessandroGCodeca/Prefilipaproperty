@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from urllib.parse import quote, quote_plus, urlsplit
 
 MASK = "***"
 # A setting is a secret when its name ends with one of these. HEALTHCHECK_URL
@@ -27,19 +28,32 @@ MIN_LEN = 8
 
 def secret_values(environ=None) -> list[str]:
     """The values of the secret settings, longest first (a key that contains
-    another is masked whole)."""
+    another is masked whole). Of a secret that is a web address (the
+    healthcheck's), its path too: a connection error prints the host and the
+    path apart, and the path is the secret part."""
     env = os.environ if environ is None else environ
     vals = {v.strip() for k, v in env.items()
             if _SECRET_NAME.search(k) and v and len(v.strip()) >= MIN_LEN}
+    vals |= {path for v in vals if v.startswith(("http://", "https://"))
+             and len(path := _path(v)) >= MIN_LEN}
     return sorted(vals, key=len, reverse=True)
 
 
+def _path(url: str) -> str:
+    try:
+        return urlsplit(url).path.strip("/")
+    except ValueError:                  # not an address after all
+        return ""
+
+
 def redact(text, environ=None) -> str:
-    """`text` with every secret value replaced by ***."""
+    """`text` with every secret value replaced by ***, also as a URL carries
+    it: `requests` percent-encodes a key's "/", "+", ":" or "=", so the raw
+    value isn't in the error's text."""
     s = "" if text is None else str(text)
     for v in secret_values(environ):
-        if v in s:
-            s = s.replace(v, MASK)
+        for form in (v, quote_plus(v), quote(v, safe=""), quote(v)):
+            s = s.replace(form, MASK)
     return s
 
 

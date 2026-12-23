@@ -3,6 +3,7 @@ database/scores.py — Cashflow and location scores: writing them, the queues of
 to score, and the requeue rules that send a stale score back.
 """
 
+import re
 from datetime import datetime, timezone
 
 import database as _db  # get_conn through the package: tests swap database.get_conn
@@ -172,6 +173,53 @@ def requeue_scores_with_stale_property_tax(market: str = "sk") -> int:
     return n
 
 
+def requeue_scores_with_stale_rent(market: str = "sk", rates: dict | None = None) -> int:
+    """Drop the scores of `market` whose rent is no longer what the engine
+    gives: the live rate in `rates` (engine.rent_comps.load_live_rates) moved,
+    a flat type got a rate of its own, or the listing's district was
+    corrected. The rebuild of the comps compares only with the rebuild before
+    it, so a rate drifting 1.8 % at a time never reached a scored listing.
+    Compares each score's stored rent with today's, at the comps' own
+    threshold, and the place the rent is for. Returns how many it dropped."""
+    from engine.financial import get_rent_estimate, match_rent_key
+    from engine.regional_prices import place_abroad
+    from engine.rent_comps import RESCORE_THRESHOLD
+    kw = _market_kw(market)
+    conn = _db.get_conn()
+    try:
+        if not _has_table(conn, "cashflow_scores"):
+            return 0
+        _ensure_cashflow_columns(conn)
+        _ensure_enrichment_columns(conn)
+        only, params = _market_sql(conn, market, "l.")
+        rows = conn.execute(f"""
+            SELECT l.id, l.size_m2, l.district, l.address_raw, l.rooms, l.has_parking,
+                   l.furnished, l.has_balcony, c.estimated_rent_eur, c.rent_key
+            FROM listings l JOIN cashflow_scores c ON c.listing_id = l.id
+            -- Only what get_unscored_cashflow() would score again.
+            WHERE l.is_active = 1 AND l.price_eur > 0 AND l.size_m2 > 0
+              AND l.lv_status != 'REJECTED'{only}
+        """, params).fetchall()
+        n = 0
+        for r in rows:
+            district, stored = r["district"] or "", r["estimated_rent_eur"]
+            moved = bool(r["rent_key"]) and r["rent_key"] != match_rent_key(district, **kw)
+            if not moved and stored:
+                try:
+                    now = get_rent_estimate(district, r["size_m2"], rooms=r["rooms"],
+                                            parking=r["has_parking"], furnished=r["furnished"],
+                                            balcony=r["has_balcony"], rates=rates, **kw)
+                except LookupError:      # no rent there any more: the comps'
+                    continue             # rebuild decides, it knows why
+                moved = abs(now / stored - 1) >= RESCORE_THRESHOLD
+            if moved or place_abroad(district, r["address_raw"]):
+                n += _drop_cashflow_score(conn, r["id"])
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
 def requeue_scores_from_older_model(market: str | None = None) -> int:
     """Drop the scores worked out by an older version of the engine
     (engine.financial.SCORING_MODEL_VERSION) or under another year's tax
@@ -322,7 +370,8 @@ def upsert_location(data: dict):
              walkability_score, industrial_zone, industrial_zone_name,
              location_score, location_tier, scored_at,
              construction_detail, noise_detail, flood_detail,
-             geo_precision, risk_checked_at, risk_tried_at)
+             geo_precision, risk_checked_at, risk_tried_at,
+             facts_checked_at, geo_checked_at)
             VALUES
             (:listing_id,:lat,:lng,:nearest_transit_m,:amenity_count,
              :grocery_count,:pharmacy_count,:school_count,
@@ -330,43 +379,162 @@ def upsert_location(data: dict):
              :walkability_score,:industrial_zone,:industrial_zone_name,
              :location_score,:location_tier,:scored_at,
              :construction_detail,:noise_detail,:flood_detail,
-             :geo_precision,:risk_checked_at,:risk_tried_at)
+             :geo_precision,:risk_checked_at,:risk_tried_at,
+             :facts_checked_at,:geo_checked_at)
         """, {**dict.fromkeys(_LOCATION_NEW_COLUMNS), **data})
-        # Mirror coordinates onto the listing row — the dashboard (satellite view,
-        # MAPS buttons) reads l["lat"]/l["lng"] via get_all_active's l.*, and
-        # location_scores' lat/lng are not part of that select. A portal's own pin
-        # is never overwritten by a geocode.
-        # The same check as a scraped pin: a geocode outside the listing's
-        # country (a namesake village abroad) is not put on its row.
-        if data.get("lat") is not None and data.get("lng") is not None:
-            import sqlite3
-
-            from scraper.geo import as_pin
-            try:
-                row = conn.execute("SELECT market FROM listings WHERE id=?",
-                                   (data["listing_id"],)).fetchone()
-            except sqlite3.OperationalError:     # a database from before markets
-                row = None
-            market = (row[0] if row and row[0] else "sk")
-            if not as_pin(data["lat"], data["lng"], market):
-                conn.commit()
-                return
-            _ensure_enrichment_columns(conn)
-            conn.execute(
-                "UPDATE listings SET lat=:lat, lng=:lng, coords_source='geocode' "
-                "WHERE id=:listing_id "
-                "  AND (coords_source IS NULL OR coords_source != 'listing')", data)
+        _mirror_point(conn, data)
         conn.commit()
     finally:
         conn.close()
 
 
-def get_location_rows_missing_risk(limit: int = 100) -> list[dict]:
+def _mirror_point(conn, data: dict) -> None:
+    """Mirror coordinates onto the listing row — the dashboard (satellite view,
+    MAPS buttons) reads l["lat"]/l["lng"] via get_all_active's l.*, and
+    location_scores' lat/lng are not part of that select. A portal's own pin
+    is never overwritten by a geocode.
+    The same check as a scraped pin: a geocode outside the listing's
+    country (a namesake village abroad) is not put on its row."""
+    if data.get("lat") is None or data.get("lng") is None:
+        return
+    import sqlite3
+
+    from scraper.geo import as_pin
+    try:
+        row = conn.execute("SELECT market FROM listings WHERE id=?",
+                           (data["listing_id"],)).fetchone()
+    except sqlite3.OperationalError:     # a database from before markets
+        row = None
+    market = (row[0] if row and row[0] else "sk")
+    if not as_pin(data["lat"], data["lng"], market):
+        return
+    _ensure_enrichment_columns(conn)
+    conn.execute(
+        "UPDATE listings SET lat=:lat, lng=:lng, coords_source='geocode' "
+        "WHERE id=:listing_id "
+        "  AND (coords_source IS NULL OR coords_source != 'listing')", data)
+
+
+def forget_unanswered_places() -> int:
+    """Rows written while OpenStreetMap was down used to say 9999 m to
+    transit and no shops, as if that had been looked up: make them unknown
+    until they are answered. Returns how many rows changed."""
+    conn = _db.get_conn()
+    try:
+        _ensure_location_columns(conn)
+        n = conn.execute("""
+            UPDATE location_scores SET nearest_transit_m=NULL, amenity_count=NULL,
+                grocery_count=NULL, pharmacy_count=NULL, school_count=NULL
+            WHERE facts_checked_at IS NULL AND nearest_transit_m >= 9999
+              AND amenity_count = 0
+              AND (construction_detail='OSM unreachable' OR noise_detail='OSM unreachable')
+        """).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
+def get_geocodes_to_recheck(market: str | None = None) -> list[dict]:
+    """Location rows geocoded before geo_checked_at existed whose precision
+    may be wrong: "street" (a whole quarter used to count as one) and "area"
+    (the listing's street may have become known since)."""
+    conn = _db.get_conn()
+    try:
+        _ensure_location_columns(conn)
+        _ensure_enrichment_columns(conn)
+        _ensure_market_columns(conn)
+        only, params = _market_sql(conn, market, "l.")
+        rows = conn.execute(f"""
+            SELECT lc.listing_id, lc.lat, lc.lng, lc.geo_precision,
+                   l.address_raw, l.district, l.market
+            FROM location_scores lc JOIN listings l ON l.id = lc.listing_id
+            WHERE lc.geo_checked_at IS NULL AND lc.geo_precision IN ('street', 'area')
+              AND COALESCE(l.coords_source, '') != 'listing'
+              AND l.is_active = 1 AND l.lv_status IN ('PASS', 'UNVERIFIED'){only}
+            ORDER BY lc.rowid
+        """, params).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def mark_geocode_checked(listing_id: str, moved_to: tuple | None = None) -> None:
+    """The row's geocode stands under the current rules — or, with `moved_to`
+    (lat, lng, precision), is replaced: what was judged at the old one is
+    forgotten and the row goes to the front of the risk backfill. Transit and
+    shops are kept when the point is the same."""
+    now = datetime.now(timezone.utc).isoformat()
+    conn = _db.get_conn()
+    try:
+        _ensure_location_columns(conn)
+        if moved_to:
+            lat, lng, precision = moved_to
+            conn.execute("""
+                UPDATE location_scores SET nearest_transit_m=NULL, amenity_count=NULL,
+                    grocery_count=NULL, pharmacy_count=NULL, school_count=NULL,
+                    facts_checked_at=NULL
+                WHERE listing_id=? AND (lat IS NOT ? OR lng IS NOT ?)
+            """, (listing_id, lat, lng))
+            conn.execute("""
+                UPDATE location_scores SET lat=?, lng=?, geo_precision=?,
+                    construction_risk=NULL, construction_detail=NULL,
+                    noise_flag=NULL, noise_detail=NULL, flood_zone=NULL, flood_detail=NULL,
+                    risk_checked_at=NULL, risk_tried_at=NULL
+                WHERE listing_id=?
+            """, (lat, lng, precision, listing_id))
+            _mirror_point(conn, {"listing_id": listing_id, "lat": lat, "lng": lng})
+        conn.execute("UPDATE location_scores SET geo_checked_at=? WHERE listing_id=?",
+                     (now, listing_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# A street with its house number: "Nábrežná 12", "Hlavná 5/A, Košice" — but
+# not a numbered city district ("Praha 4", "Košice 1").
+_HOUSE_NUMBER_RE = re.compile(
+    r"([^\W\d_]{3,})\.?\s+\d+\s?[a-z]?(?:/\d*\s?[a-z]?)?\s*(?:,|$)", re.I)
+_NUMBERED_CITIES = {"praha", "bratislava", "košice", "brno", "plzeň", "ostrava",
+                    "pardubice", "liberec"}
+
+
+def has_house_number(address: str | None) -> bool:
+    return any(m.group(1).lower() not in _NUMBERED_CITIES
+               for m in _HOUSE_NUMBER_RE.finditer(address or ""))
+
+
+def _address_moved(conn, listing_id: str, old: str | None, new: str | None) -> bool:
+    """A listing's address changed: drop its location row when the new text
+    can place it better — it was located only to an area and the new address
+    says more, or its street and house number are other ones. A rewording, or
+    a vaguer address, keeps the row (each geocode may be paid)."""
+    def norm(a):
+        return " ".join((a or "").casefold().split())
+    old, new = norm(old), norm(new)
+    if not new or new in old or not _has_table(conn, "location_scores"):
+        return False
+    row = conn.execute("SELECT geo_precision FROM location_scores WHERE listing_id=?",
+                       (listing_id,)).fetchone()
+    if row is None:
+        return True                     # never located: worth trying at once
+    if row[0] != "area" and not (has_house_number(old) and has_house_number(new)
+                                 and old.split(",")[0] != new.split(",")[0]):
+        return False
+    return _drop_location_score(conn, listing_id)
+
+
+def get_location_rows_missing_risk(limit: int = 100, market: str | None = None) -> list[dict]:
     """Location rows whose risk answers are still to come, for active listings
     the location step scores — LV PASS and UNVERIFIED, as in
     get_unscored_location: rows written before real risk data existed, and
     rows OpenStreetMap didn't answer for (risk_checked_at NULL, or stamped
-    "OSM unreachable" by a version that marked them checked all the same).
+    "OSM unreachable" by a version that marked them checked all the same),
+    rows whose transit or shops may never have been answered (none stored, and
+    no facts_checked_at), and rows the flood map didn't answer for — "layer
+    not found" included, which one failed request used to put on every flat
+    (a layer that really is missing is worded differently now, and final).
+    `market` keeps one market's rows (None: all).
     Least recently asked first, so a point that never gets an answer doesn't
     hold the others back. Carries the listing's own map pin (listing_lat/
     listing_lng, coords_source), the stored point and its precision, and the
@@ -377,32 +545,55 @@ def get_location_rows_missing_risk(limit: int = 100) -> list[dict]:
         _ensure_location_columns(conn)
         _ensure_enrichment_columns(conn)
         _ensure_market_columns(conn)
-        rows = conn.execute("""
+        only, params = _market_sql(conn, market, "l.")
+        rows = conn.execute(f"""
             SELECT lc.listing_id, lc.lat, lc.lng, lc.geo_precision,
-                   lc.nearest_transit_m, lc.amenity_count,
+                   lc.nearest_transit_m, lc.amenity_count, lc.facts_checked_at,
+                   lc.construction_risk, lc.construction_detail,
+                   lc.noise_flag, lc.noise_detail, lc.flood_zone, lc.flood_detail,
                    l.address_raw, l.district, l.energy_class,
                    l.lat AS listing_lat, l.lng AS listing_lng, l.coords_source,
                    l.market
             FROM location_scores lc JOIN listings l ON l.id = lc.listing_id
             WHERE (lc.risk_checked_at IS NULL
                    OR lc.construction_detail = 'OSM unreachable'
-                   OR lc.noise_detail = 'OSM unreachable')
+                   OR lc.noise_detail = 'OSM unreachable'
+                   OR lc.nearest_transit_m IS NULL OR lc.amenity_count IS NULL
+                   OR (lc.facts_checked_at IS NULL
+                       AND (lc.nearest_transit_m >= 9999 OR lc.amenity_count = 0))
+                   OR (lc.flood_zone IS NULL
+                       AND (lc.flood_detail LIKE 'flood service %'
+                            OR lc.flood_detail LIKE 'flood layer % not found%')))
               AND l.is_active = 1
-              AND l.lv_status IN ('PASS', 'UNVERIFIED')
+              AND l.lv_status IN ('PASS', 'UNVERIFIED'){only}
             ORDER BY lc.risk_tried_at IS NOT NULL, lc.risk_tried_at, lc.rowid
             LIMIT ?
-        """, (limit,)).fetchall()
+        """, (*params, limit)).fetchall()
     finally:
         conn.close()
     return [dict(r) for r in rows]
 
 
+def mark_risk_tried(listing_id: str) -> None:
+    """The risk backfill could not ask about the row just now: it stays due,
+    behind the rows not asked for longer."""
+    conn = _db.get_conn()
+    try:
+        _ensure_location_columns(conn)
+        conn.execute("UPDATE location_scores SET risk_tried_at=? WHERE listing_id=?",
+                     (datetime.now(timezone.utc).isoformat(), listing_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def update_location_risk(listing_id: str, risk: dict, checked: bool = True) -> None:
     """Write construction / noise / flood answers (and the geocode precision
-    they were judged at) onto an existing location row. lat/lng, and the
-    location score and tier recomputed from the new flags, are written when
-    given and kept otherwise. `checked` False: the answers are incomplete
-    (OpenStreetMap didn't answer), so the row stays due for another try."""
+    they were judged at) onto an existing location row. lat/lng, the transit
+    and amenity facts, and the location score and tier recomputed from the new
+    flags, are written when given and kept otherwise. `checked` False: the
+    answers are incomplete (OpenStreetMap or the flood map didn't answer), so
+    the row stays due for another try."""
     now = datetime.now(timezone.utc).isoformat()
     conn = _db.get_conn()
     try:
@@ -418,10 +609,18 @@ def update_location_risk(listing_id: str, risk: dict, checked: bool = True) -> N
                 lat=COALESCE(:lat, lat), lng=COALESCE(:lng, lng),
                 location_score=COALESCE(:location_score, location_score),
                 location_tier=COALESCE(:location_tier, location_tier),
-                walkability_score=COALESCE(:walkability_score, walkability_score)
+                walkability_score=COALESCE(:walkability_score, walkability_score),
+                nearest_transit_m=COALESCE(:nearest_transit_m, nearest_transit_m),
+                amenity_count=COALESCE(:amenity_count, amenity_count),
+                grocery_count=COALESCE(:grocery_count, grocery_count),
+                pharmacy_count=COALESCE(:pharmacy_count, pharmacy_count),
+                school_count=COALESCE(:school_count, school_count),
+                facts_checked_at=COALESCE(:facts_checked_at, facts_checked_at)
             WHERE listing_id=:listing_id
         """, {"lat": None, "lng": None, "location_score": None,
               "location_tier": None, "walkability_score": None,
+              "nearest_transit_m": None, "amenity_count": None, "grocery_count": None,
+              "pharmacy_count": None, "school_count": None, "facts_checked_at": None,
               **risk, "listing_id": listing_id,
               "risk_checked_at": now if checked else None, "risk_tried_at": now})
         conn.commit()

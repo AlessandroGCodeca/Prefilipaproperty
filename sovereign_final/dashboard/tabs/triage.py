@@ -10,14 +10,12 @@ two lines a flat, 25 to a page; the page carries both and the stylesheet
 shows the one that fits (dashboard/style.py, .st-key-triage_wide/_narrow).
 """
 
-from datetime import datetime
-
 import streamlit as st
 from pandas.api.types import is_numeric_dtype
 
 import markets
 
-from dashboard.fmt import _features_label, _lv_state, esc, money
+from dashboard.fmt import _digest, _features_label, _lv_state, esc, money
 
 # Always shown, first and pinned; the column chooser hides any other.
 PINNED = ("", "Grade", "Title", "Price", "Surplus")
@@ -218,6 +216,7 @@ def render(v) -> None:
                     "fetches the portals and scores what it finds, in a few minutes.")
     else:
         from engine.financial import compute_deal_score
+        from modules.contract_draft import local_now
         emoji_map = {"GREEN": "🟢", "YELLOW": "🟡", "WHITE": "⚪", "PENDING": "⏳"}
         triage_rows = []
         for l in scored:
@@ -310,7 +309,7 @@ def render(v) -> None:
             # Built on the click, not on every rerun.
             st.download_button(
                 "⬇️ CSV", data=lambda: triage_csv(df), mime="text/csv", width="stretch",
-                file_name=f"sovereign_triage_{datetime.now():%Y-%m-%d}.csv", key="triage_csv",
+                file_name=f"sovereign_triage_{local_now():%Y-%m-%d}.csv", key="triage_csv",
                 help=f"Every row and column of this table as filtered — for your bank, "
                      f"adviser or partner. Money in {v_cur}; opens in Excel.")
         picked = wide.dataframe(
@@ -335,7 +334,7 @@ def render(v) -> None:
                 "Size":    st.column_config.NumberColumn(format="%d m²"),
                 "Rent":    money_col("Rent"),
                 "Surplus": money_col("Surplus", pinned=True),
-                "+2pp":    money_col("+2pp", help="s.r.o. surplus at the mortgage rate + 2 pp"),
+                "+2pp":    money_col("+2pp", help="Monthly surplus at the mortgage rate + 2 pp"),
                 "Below%":  st.column_config.NumberColumn(
                     format="%.0f%%", help="Asking €/m² below the regional median "
                                           "(negative = above it; blank = no benchmark)"),
@@ -353,7 +352,10 @@ def render(v) -> None:
             # D3: a ticked row shows that flat's summary under the table;
             # UX5: several ticked can be starred, compared or passed at once.
             on_select="rerun", selection_mode="multi-row",
-            key=f"triage_pick{st.session_state.get('triage_gen', 0)}",
+            # The browser keeps ticked row NUMBERS under this key: with other
+            # rows (a filter, a price change) they would be other flats, so
+            # the key carries the rows.
+            key=f"triage_pick{st.session_state.get('triage_gen', 0)}_{_digest(df['_id'])}",
         )
         rows = (picked.selection.rows if picked else []) or []
         chosen = [by_id[df.iloc[r]["_id"]] for r in rows if df.iloc[r]["_id"] in by_id]

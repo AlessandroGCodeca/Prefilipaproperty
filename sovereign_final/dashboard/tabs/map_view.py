@@ -18,7 +18,7 @@ import streamlit as st
 
 import markets
 
-from dashboard.fmt import amt, esc, sgn
+from dashboard.fmt import _digest, amt, esc, sgn
 
 # The palette's colours (dashboard/style.py tokens).
 CLASS_COLOR = {"GREEN": [61, 220, 151], "YELLOW": [245, 184, 74],
@@ -282,7 +282,8 @@ def render(v) -> None:
                            horizontal=True, key="map_how",
                            help="On foot and by car: openrouteservice (ORS_API_KEY) or the "
                                 "public OSRM servers. Public transport needs "
-                                "GOOGLE_ROUTES_API_KEY.")
+                                "GOOGLE_ROUTES_API_KEY, and is for leaving at 08:00 on the "
+                                "next working day.")
         mode = next((m for m, label in travel.MODES.items() if label == how), None)
         with t2:
             max_min = st.slider("Within minutes", 5, 120, 30, step=5, key="map_min",
@@ -422,7 +423,10 @@ def render(v) -> None:
             table, hide_index=True, width="stretch", height=min(320, 40 + 35 * len(table)),
             column_order=["Title", "Price", "Surplus", "Class"],
             column_config={"Price": v.money_col("Price"), "Surplus": v.money_col("Surplus")},
-            on_select="rerun", selection_mode="single-row", key="map_list")
+            on_select="rerun", selection_mode="single-row",
+            # The browser keeps the ticked row's number under this key: with
+            # other rows it would be another flat, so the key carries the rows.
+            key=f"map_list_{_digest(table['_id'])}")
         rows = (sel.selection.rows if sel else []) or []
         if rows and not picked:
             picked = by_id.get(table.iloc[rows[0]]["_id"])

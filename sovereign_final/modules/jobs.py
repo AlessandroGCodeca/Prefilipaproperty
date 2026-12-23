@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass
 
 from modules.pipeline_state import PipelineBusy, PipelineLock
+from modules.redact import redact
 
 log = logging.getLogger("sovereign")
 
@@ -71,7 +72,8 @@ def start(label: str, step) -> str | None:
         try:
             lock.acquire()
         except PipelineBusy as busy:
-            return f"{busy}. Try again when it has finished."
+            return f"{busy}. " + ("Try again in a minute." if busy.checking else
+                                  "Try again when it has finished.")
         _seq += 1
         job = Job(id=_seq, label=label, started=time.time())
         _job = job
@@ -90,7 +92,7 @@ def _work(job: Job, step, lock: PipelineLock) -> None:
         level, message = step(progress)
     except Exception as e:
         log.exception(f"Dashboard job {job.label} failed")
-        level, message = "error", f"❌ {job.label} failed: {e}"
+        level, message = "error", f"❌ {job.label} failed: {redact(e)}"
     finally:
         lock.release()
     job.level, job.message = level, message

@@ -19,14 +19,20 @@ This opens each suspect listing's page and settles it:
                       that has since been removed; the row goes back to PENDING
                       for the dev-project harvest or a later read to fill
 
-  python3 repair_prices.py [max_listings] [--dry-run]
+A page that could not be opened settles nothing: the listing keeps its price.
+
+  python3 repair_prices.py [max_listings] [--dry-run] [topreality]
 
 Default max_listings=100. --dry-run reports what it would change and writes
-nothing. nehnutelnosti only — that is where the page-scanning bug was.
+nothing. Reads nehnutelnosti.sk listings; with "topreality", Topreality.sk's,
+whose pages gave a neighbour's price in the same way (over plain HTTP, without
+a browser).
 """
+import contextlib
 import logging
 import sys
 import os
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -38,6 +44,7 @@ from scraper.nehnutelnosti import (  # noqa: E402
 )
 
 SOURCE = "nehnutelnosti"
+SOURCES = (SOURCE, "topreality")
 
 
 def _parse_args(argv) -> tuple[int, bool]:
@@ -71,14 +78,39 @@ def repeated_across_sizes(proposals) -> set:
     return {p["id"] for p in proposals if p["price"] in repeated}
 
 
-def _read_proposals(page, suspects) -> tuple[list, int]:
-    """Read every suspect's page first, deciding nothing yet."""
+def _read_topreality(session, url: str) -> dict:
+    """A Topreality listing's page as _scrape_detail_page gives a
+    Nehnutelnosti one: {} when it was not read, {"gone": True} when the site
+    says it does not exist."""
+    from scraper import topreality
+    status, html = topreality._fetch(url, session)
+    time.sleep(0.4)
+    if status in (404, 410):
+        return {"gone": True}
+    if status != 200:
+        return {}
+    listing = topreality._build_listing_from_detail(url, html, "")
+    if not listing:
+        return {}
+    return {"title": listing["title"], "size": listing["size_m2"], "price": listing["price_eur"]}
+
+
+def _read_proposals(page, suspects, read=None) -> tuple[list, int]:
+    """Read every suspect's page first, deciding nothing yet. `read(page,
+    url)` reads one; a page it could not read counts as failed."""
+    read = read or _scrape_detail_page
     proposals, failed = [], 0
     for i, row in enumerate(suspects, 1):
         try:
-            detail = _scrape_detail_page(page, row["url"])
+            detail = read(page, row["url"])
         except Exception as e:
             print(f"  [{i}/{len(suspects)}] read error: {e}", flush=True)
+            failed += 1
+            continue
+        if not detail:
+            # Not opened (network, timeout, a refusal). That is no page
+            # without a price, and clearing on it would wipe a good one.
+            print(f"  [{i}/{len(suspects)}] not read: {row['url']}", flush=True)
             failed += 1
             continue
         proposals.append({
@@ -87,8 +119,8 @@ def _read_proposals(page, suspects) -> tuple[list, int]:
             "title": row["title"] or row["url"],
             "old": float(row["price_eur"] or 0),
             "size_m2": float(row["size_m2"] or 0),
-            "price": float((detail or {}).get("price") or 0),
-            "gone": bool((detail or {}).get("gone")),
+            "price": float(detail.get("price") or 0),
+            "gone": bool(detail.get("gone")),
         })
         if i % 20 == 0 or i == len(suspects):
             print(f"  read {i}/{len(suspects)}", flush=True)
@@ -113,19 +145,9 @@ def decide(p: dict, rejected: set) -> tuple[str, float | None]:
     return "cleared", 0
 
 
-def main() -> int:
-    limit, dry_run = _parse_args(sys.argv[1:])
-
-    suspects = get_shared_price_listings(SOURCE, limit=limit)
-    if not suspects:
-        print("No listing shares a price with a differently-sized listing. "
-              "Nothing to repair.")
-        return 0
-
-    print(f"{len(suspects)} listings share a price with a differently-sized "
-          f"listing (limit {limit})"
-          f"{'  — DRY RUN, nothing will be written' if dry_run else ''}\n")
-
+@contextlib.contextmanager
+def _browser_page():
+    """A browser page warmed up on the search index."""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
@@ -139,9 +161,32 @@ def main() -> int:
                 page.wait_for_timeout(2000)
             except Exception as e:
                 print(f"Warm-up page failed ({e}) — trying the listings anyway.")
-            proposals, failed = _read_proposals(page, suspects)
+            yield page
         finally:
             browser.close()
+
+
+def main() -> int:
+    limit, dry_run = _parse_args(sys.argv[1:])
+
+    source = next((s for s in SOURCES if s in sys.argv[1:]), SOURCE)
+    suspects = get_shared_price_listings(source, limit=limit)
+    if not suspects:
+        print("No listing shares a price with a differently-sized listing. "
+              "Nothing to repair.")
+        return 0
+
+    print(f"{len(suspects)} listings share a price with a differently-sized "
+          f"listing (limit {limit})"
+          f"{'  — DRY RUN, nothing will be written' if dry_run else ''}\n")
+
+    if source == "topreality":
+        from scraper import topreality
+        proposals, failed = _read_proposals(
+            topreality.make_session(topreality.BASE), suspects, _read_topreality)
+    else:
+        with _browser_page() as page:
+            proposals, failed = _read_proposals(page, suspects)
 
     rejected = repeated_across_sizes(proposals)
     corrected = cleared = confirmed = deactivated = 0

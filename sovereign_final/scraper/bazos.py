@@ -14,8 +14,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from config import SCRAPE_DELAY_SEC, SALE_PRICE_MIN_EUR
 from database import upsert_listing, init_db
 from scraper._http import get, make_session
-from scraper.nehnutelnosti import _extract_location_from_text
-from scraper.textparse import bazos_title_link, is_excluded_listing, rooms_from_title
+from scraper.nehnutelnosti import (
+    _deactivate_non_apartments as _deactivate_no_flats, _extract_location_from_text,
+)
+from scraper.rentals import _names_a_place, _same_part_named_city
+from scraper.textparse import (
+    bazos_title_link, is_excluded_listing, is_off_market, rooms_from_title,
+)
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +49,8 @@ def _price(text: str) -> float:
     has_currency = False
     candidates: list[float] = []
     # Match prices with a € or EUR suffix and either grouped digits or 4–8 plain digits.
-    for m in re.finditer(r"(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*(?:€|EUR)", text, re.I):
+    # Never starting at the 2 of "m2": "70 m2 139 000 €" is not 2 139 000 €.
+    for m in re.finditer(r"(?<!\d)(?<!m)(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*(?:€|EUR)", text, re.I):
         has_currency = True
         try:
             v = float(re.sub(r"[\s\xa0  ]", "", m.group(1)))
@@ -81,6 +87,38 @@ def _size(text: str) -> float:
 def _district(text: str) -> str:
     parts = [p.strip() for p in (text or "").split(",")]
     return parts[-1] if parts else ""
+
+
+_POSTCODE_RE = re.compile(r"(?<!\d)\d{3}\s?\d{2}(?!\d)")
+
+
+def _location(place: str, title: str, card_text: str) -> str:
+    """Where a card's flat is.
+
+    The portal's own location field decides the town, as for a rental
+    (rentals.build_rental): the title and the text only refine it to a part of
+    that same city ("Bratislava" + "v Rači"). Another town they name —
+    "Bratislava 25 min", a seller called Martin — is not where the flat is. A
+    field naming a place the matcher does not know (a village) is stored as
+    it stands, without its postcode: the engine finds a municipality's kraj.
+    The ad's words place the flat only when the field names nothing."""
+    own = _extract_location_from_text(place)
+    if own:
+        for text in (title, card_text):
+            found = _extract_location_from_text(f"{place} {text}")
+            if (found.endswith(", " + own)
+                    or _same_part_named_city(place, own, found, title)):
+                return found
+        return own
+    if not _names_a_place(place):
+        return _extract_location_from_text(card_text)
+    from engine.regional_prices import kraj_for_district
+    name = _POSTCODE_RE.sub("", place).strip(" ,-")
+    if kraj_for_district(name):
+        return name
+    # Neither a town nor a municipality ("Slovensko", a street): the title may
+    # name the town.
+    return _extract_location_from_text(title) or name
 
 
 def check_reachable() -> tuple[int, str]:
@@ -122,11 +160,7 @@ def _build_listing_from_card(card, link) -> dict | None:
     # Location — bazos uses div.inzeratylok
     loc = card.select_one("div.inzeratylok, .lokalita, [class*='lokalita'], [class*='mesto']")
     addr = loc.get_text(" ", strip=True) if loc else ""
-    # Bazos location strings often trail in a postcode ("821 01") or a region
-    # ("okr. Bratislava II") that _district() then returns as the district —
-    # garbage for rent estimates. Scan the card text for a known Slovak
-    # city/suburb name and prefer that when found.
-    matched = _extract_location_from_text(addr) or _extract_location_from_text(card_text)
+    matched = _location(addr, title, card_text)
 
     # Image
     img_tag = card.select_one("img[src]")
@@ -165,24 +199,44 @@ def _build_listing_from_link(link) -> dict | None:
     return _build_listing_from_card(card, link) if card else None
 
 
-def scrape_page(offset: int, session=None) -> list[dict]:
-    # The path-based listing pages only: robots.txt allows these.
-    for url in [PAGE_URL.format(offset=offset) if offset else BASE + CATEGORY]:
-        try:
-            r = get(url, session=session, timeout=20)
-            if r.status_code == 200:
-                break
-        except Exception as e:
-            log.warning(f"    ⚠️ Offset {offset} ({url}): {e}")
-            r = None
-    else:
-        return []
+class _Page(list):
+    """The listings kept from one search page. `cards` counts the ads it held,
+    kept or not, and `off_market` the addresses of the sold, reserved and
+    wanted ones."""
 
-    if not r or r.status_code != 200:
-        log.warning(f"    ⚠️ Offset {offset}: HTTP {r.status_code if r else '?'}")
-        return []
+    def __init__(self):
+        super().__init__()
+        self.cards = 0
+        self.off_market: list[str] = []
+
+
+def scrape_page(offset: int, session=None) -> _Page | None:
+    """One search page's listings, or None when the page could not be read —
+    which is not the same as an empty page, the end of the results."""
+    # The path-based listing pages only: robots.txt allows these.
+    url = PAGE_URL.format(offset=offset) if offset else BASE + CATEGORY
+    try:
+        r = get(url, session=session, timeout=20)
+    except Exception as e:
+        log.warning(f"    ⚠️ Offset {offset} ({url}): {e}")
+        return None
+    if r.status_code != 200:
+        log.warning(f"    ⚠️ Offset {offset}: HTTP {r.status_code}")
+        return None
 
     soup = BeautifulSoup(r.text, "html.parser")
+    results = _Page()
+
+    def add(link, build, *args):
+        href = link.get("href", "")
+        try:
+            rec = build(*args)
+            if rec:
+                results.append(rec)
+            elif "/inzerat/" in href and is_off_market(link.get_text(strip=True), href):
+                results.off_market.append(href)
+        except Exception as e:
+            log.warning(f"    ⚠️ Card error: {e}")
 
     # Primary: real card class is "inzeraty inzeratyflex" (confirmed from live DOM)
     cards = (
@@ -190,37 +244,87 @@ def scrape_page(offset: int, session=None) -> list[dict]:
         or soup.select("div.inzeraty.inzeratyflex")
         or soup.select("div[class*='inzeratyflex']")
     )
-
-    results = []
-
     if cards:
+        results.cards = len(cards)
         for card in cards:
-            try:
-                link = bazos_title_link(card)
-                if not link:
-                    continue
-                rec = _build_listing_from_card(card, link)
-                if rec:
-                    results.append(rec)
-            except Exception as e:
-                log.warning(f"    ⚠️ Card error: {e}")
+            link = bazos_title_link(card)
+            if link:
+                add(link, _build_listing_from_card, card, link)
     else:
         # Fallback: collect all /inzerat/ links (avoids missing listings)
-        links = soup.select("a[href*='/inzerat/']")
-        seen = set()
-        for link in links:
-            href = link.get("href", "")
-            if href in seen:
-                continue
-            seen.add(href)
-            try:
-                rec = _build_listing_from_link(link)
-                if rec:
-                    results.append(rec)
-            except Exception as e:
-                log.warning(f"    ⚠️ Link error: {e}")
-
+        links = {}
+        for link in soup.select("a[href*='/inzerat/']"):
+            links.setdefault(link.get("href", ""), link)
+        results.cards = len(links)
+        for link in links.values():
+            add(link, _build_listing_from_link, link)
     return results
+
+
+_AD_NUMBER_RE = re.compile(r"/inzerat/(\d+)/")
+
+
+def _rows_of_ad(conn, url: str) -> list:
+    """Every stored row of the ad at `url`, the oldest first. Bazoš knows an ad
+    by its number; the rest of the address is its title, which changes when
+    the seller edits it."""
+    m = _AD_NUMBER_RE.search(url or "")
+    if not m:
+        return []
+    return conn.execute(
+        "SELECT id, url FROM listings WHERE source='bazos' AND url LIKE ? "
+        "ORDER BY scraped_at, id", (f"%/inzerat/{m.group(1)}/%",)).fetchall()
+
+
+def _keep_one_row(url: str) -> None:
+    """Point the ad's oldest row — the one with its price history, the owner's
+    notes and the deal stage — at the address the ad has now, so upsert_listing
+    updates it instead of adding a second flat. A newer row an earlier version
+    added for the same ad is deactivated, not deleted: it keeps what was
+    entered on it, and takes the old address (addresses are unique)."""
+    from database import get_conn
+    conn = get_conn()
+    try:
+        rows = _rows_of_ad(conn, url)
+        if not rows or (len(rows) == 1 and rows[0][1] == url):
+            return
+        keep_id, old_url = rows[0][0], rows[0][1]
+        if old_url != url:
+            holder = next((r[0] for r in rows[1:] if r[1] == url), None)
+            if holder:
+                conn.execute("UPDATE listings SET url=? WHERE id=?", (f"{url}#{holder}", holder))
+            conn.execute("UPDATE listings SET url=? WHERE id=?", (url, keep_id))
+            if holder:
+                conn.execute("UPDATE listings SET url=? WHERE id=?", (old_url, holder))
+        for r in rows[1:]:
+            conn.execute("UPDATE listings SET is_active=0 WHERE id=?", (r[0],))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _deactivate_ads(hrefs) -> int:
+    """Deactivate the stored rows of ads now sold, reserved or wanted. The ad's
+    title changed, so its address did too: they are found by number."""
+    if not hrefs:
+        return 0
+    from database import get_conn
+    conn = get_conn()
+    try:
+        n = sum(conn.execute("UPDATE listings SET is_active=0 WHERE id=? AND is_active=1",
+                             (r[0],)).rowcount
+                for href in hrefs for r in _rows_of_ad(conn, href))
+        conn.commit()
+    finally:
+        conn.close()
+    if n:
+        log.info(f"  ↳ {n} bazos ads now sold, reserved or not for sale")
+    return n
+
+
+def _deactivate_non_apartments() -> int:
+    """Deactivate stored rows whose title names no flat for sale."""
+    return _deactivate_no_flats("bazos")
 
 
 def _backfill_blank_districts() -> int:
@@ -269,6 +373,11 @@ def _zero_bogus_prices() -> int:
     return n
 
 
+# With this many pages in a row unread, each asked for twice, the connection
+# or the site is down, and the remaining pages would only wait out timeouts.
+_MAX_FAILED_IN_A_ROW = 3
+
+
 def run(max_pages: int = 10) -> int:
     status, snippet = check_reachable()
     if status != 200:
@@ -278,26 +387,46 @@ def run(max_pages: int = 10) -> int:
 
     log.info(f"🔍 Bazos.sk ({max_pages} pages)...")
     session = make_session(warmup_url=BASE)
-    total = 0
+    total = asked = failed = in_a_row = 0
     for p in range(max_pages):
         offset = p * PAGE_SIZE
+        asked += 1
         listings = scrape_page(offset, session=session)
+        if listings is None:
+            time.sleep(SCRAPE_DELAY_SEC)
+            listings = scrape_page(offset, session=session)
+        if listings is None:
+            # One page that times out is not the end of the results.
+            failed += 1
+            in_a_row += 1
+            if in_a_row >= _MAX_FAILED_IN_A_ROW:
+                break
+            continue
+        in_a_row = 0
         for l in listings:
             try:
+                _keep_one_row(l["url"])
                 upsert_listing(l)
                 total += 1
             except Exception as e:
                 log.warning(f"    DB error: {e}")
+        _deactivate_ads(listings.off_market)
         log.info(f"  Page {p+1} (offset={offset}): {len(listings)} found")
-        if not listings and p > 0:
-            break  # stop early if a page returns nothing (end of results)
+        if not listings.cards and p > 0:
+            break  # a page that loaded without ads: the end of the results
         time.sleep(SCRAPE_DELAY_SEC)
+    if failed:
+        log.warning(f"  ⚠️ Bazos: {failed} of {asked} pages could not be read")
 
+    if total == 0 and failed == asked:
+        raise RuntimeError("Bazos: no page could be read (timeouts or refusals); "
+                           "the scraper itself is probably fine.")
     if total == 0:
         raise RuntimeError(
             "Bazos responded but 0 listings found — "
             "URL or selectors may have changed."
         )
+    _deactivate_non_apartments()
     _zero_bogus_prices()
     _backfill_blank_districts()
     from engine.regional_prices import (

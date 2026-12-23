@@ -80,13 +80,15 @@ def get_auction(act_id: str) -> dict | None:
     return dict(r) if r else None
 
 
-def auctions_without_detail(limit: int) -> list[str]:
+def auctions_without_detail(limit: int, today: date | None = None) -> list[str]:
+    """The auctions still to come (from `today` on) whose record hasn't been
+    read, soonest first."""
     conn = _db.get_conn()
     try:
         _ensure(conn)
         rows = conn.execute("SELECT act_id FROM auctions WHERE subject_kind IS NULL "
                             "AND auction_date >= ? ORDER BY auction_date LIMIT ?",
-                            (date.today().isoformat(), limit)).fetchall()
+                            ((today or date.today()).isoformat(), limit)).fetchall()
     finally:
         conn.close()
     return [r[0] for r in rows]

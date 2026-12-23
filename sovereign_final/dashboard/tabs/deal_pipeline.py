@@ -7,7 +7,7 @@ import streamlit as st
 
 from database import DEAL_STAGES
 
-from dashboard.cards import _load_stage
+from dashboard.cards import _load_box, _load_stage
 from dashboard.fmt import _local_stamp, _tag_market, amt, esc, market_badge, safe_href
 
 
@@ -75,6 +75,10 @@ def render(v) -> None:
             _load_stage("pipe_stage", cur, pick_id)
             pick_stage = st.selectbox("Stage", DEAL_STAGES, key="pipe_stage")
         with p3:
+            # The deal's own note, as on its card: the box kept what was typed
+            # for the deal picked before, and an empty one wiped the note.
+            have = stages.get(pick_id) or {}
+            _load_box("pipe_note", have.get("note") or "", pick_id, have.get("updated_at"))
             pick_note = st.text_input("Note", key="pipe_note")
         # In demo mode the picker still offers the real tracked deals, and
         # those can move; a demo row isn't in the database.

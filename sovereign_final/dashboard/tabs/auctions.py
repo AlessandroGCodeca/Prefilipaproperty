@@ -43,10 +43,14 @@ def render(v) -> None:
     with c2:
         flats_only = st.checkbox("Flats only (once read)", value=False, key="auct_flats")
         town = st.text_input("Town contains", key="auct_town", placeholder="e.g. Trnava")
+    on_record = len(rows)
     if flats_only:
         rows = [r for r in rows if r.get("is_flat")]
     if town.strip():
         rows = [r for r in rows if town.strip().lower() in (r.get("municipality") or "").lower()]
+    if on_record and not rows:
+        st.info(f"No auction matches; {on_record} on record. Clear the town or “Flats only”.")
+        return
     if not rows:
         st.info("No auction on record yet. 🔄 READ THE REGISTER reads the next six weeks.")
         return

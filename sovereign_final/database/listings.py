@@ -11,10 +11,10 @@ from database.prices import (
     _ensure_price_history, _has_price_history, _record_price, forget_price,
 )
 from database.schema import (
-    _ensure_dev_project_column, _ensure_enrichment_columns, _ensure_market_columns,
-    _market_sql,
+    _ensure_dev_project_column, _ensure_enrichment_columns, _ensure_location_columns,
+    _ensure_market_columns, _has_table, _market_kw, _market_sql,
 )
-from database.scores import _drop_cashflow_score, _drop_location_score
+from database.scores import _address_moved, _drop_cashflow_score, _drop_location_score
 
 
 # Detect dev-project listings (multi-unit projects, not individual buyable
@@ -180,6 +180,44 @@ def get_rejected():
 
 
 # ── Cross-portal duplicates ──────────────────────────────────────────────────
+def _failed_copies_gone(conn, rows: list[dict], members: dict[str, list[str]],
+                        only: str, params: tuple) -> set[str]:
+    """The shown listings that are the same flat as an LV-rejected one no
+    longer advertised, with the rest of their group. The rejected one only
+    marks them: it can't join two of them into a group, nor keep them apart.
+    A listing whose own title deed was read clean since is left out."""
+    from engine.duplicates import _location_key, contradict, is_same_flat
+    gone: dict[str, list[dict]] = {}
+    for r in conn.execute(f"""
+            SELECT id, url, source, district, size_m2, price_eur, rooms, floor,
+                   scraped_at, lv_status, lv_checked_at, market, lat, lng, coords_source,
+                   address_raw, primary_image_url
+            FROM listings
+            WHERE is_active = 0 AND lv_status = 'REJECTED'
+              AND price_eur > 0 AND size_m2 > 0
+              AND (is_dev_project IS NULL OR is_dev_project = 0){only}""", params).fetchall():
+        loc = _location_key(dict(r))
+        if loc:
+            gone.setdefault(loc, []).append(dict(r))
+    if not gone:
+        return set()
+    by_id = {r["id"]: r for r in rows}
+    group = {i: ids for ids in members.values() for i in ids}
+
+    def clean_since(r: dict, failed: dict) -> bool:
+        return (r["lv_status"] in ("PASS", "CLEAN")
+                and (r["lv_checked_at"] or "") > (failed["lv_checked_at"] or ""))
+
+    out: set[str] = set()
+    for r in rows:
+        for failed in gone.get(_location_key(r), ()):
+            copies = [by_id[i] for i in group.get(r["id"], [r["id"]])]
+            if is_same_flat(r, failed) and not any(contradict(c, failed) for c in copies):
+                out |= {c["id"] for c in copies
+                        if c["lv_status"] != "REJECTED" and not clean_since(c, failed)}
+    return out
+
+
 def mark_duplicates(market: str | None = None) -> int:
     """Group copies of the same flat across portals (engine.duplicates) and
     store each member's primary id in listings.dup_group. Re-run from scratch
@@ -193,7 +231,8 @@ def mark_duplicates(market: str | None = None) -> int:
     LV-rejected copies take part in the matching but never in a group: the
     dashboard hides them, so a group is only the copies it shows. What they
     do leave is dup_lv_failed on every shown copy of the same flat — the
-    title deed that failed is that flat's, whichever portal carried it."""
+    title deed that failed is that flat's, whichever portal carried it, and
+    still is after that portal's ad was taken down (_failed_copies_gone)."""
     from engine.duplicates import group_duplicates
     conn = _db.get_conn()
     try:
@@ -202,7 +241,7 @@ def mark_duplicates(market: str | None = None) -> int:
         only, params = _market_sql(conn, market)
         rows = [dict(r) for r in conn.execute(f"""
             SELECT id, url, source, district, size_m2, price_eur, rooms, floor,
-                   scraped_at, lv_status, market, lat, lng, coords_source,
+                   scraped_at, lv_status, lv_checked_at, market, lat, lng, coords_source,
                    address_raw, primary_image_url
             FROM listings
             WHERE is_active = 1
@@ -228,6 +267,8 @@ def mark_duplicates(market: str | None = None) -> int:
             if len(shown) < len(ids):
                 conn.executemany("UPDATE listings SET dup_lv_failed=1 WHERE id=?",
                                  [(i,) for i in shown])
+        conn.executemany("UPDATE listings SET dup_lv_failed=1 WHERE id=?",
+                         [(i,) for i in _failed_copies_gone(conn, rows, members, only, params)])
         conn.commit()
     finally:
         conn.close()
@@ -328,6 +369,11 @@ def deactivate_stale_listings(days: int = 21, market: str | None = None,
     empty `sources` retires nothing). `exclude_sources` leaves those
     portals' listings out.
 
+    Time in which a portal wasn't read doesn't count as time unseen
+    (portal_runs.unseen_cutoff): after three weeks with the computer off, or
+    with the portal blocked, the first good run saw only that day's result
+    pages, and everything else on the portal was retired at once.
+
     Returns the number of rows deactivated.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
@@ -345,11 +391,16 @@ def deactivate_stale_listings(days: int = 21, market: str | None = None,
         if exclude:
             only += f" AND source NOT IN ({','.join('?' * len(exclude))})"
             params = (*params, *exclude)
-        n = conn.execute(
-            "UPDATE listings SET is_active=0 "
-            f"WHERE is_active=1 AND last_seen_at < ?{only}",
-            (cutoff, *params),
-        ).rowcount
+        from database.portal_runs import unseen_cutoff
+        n = 0
+        for (source,) in conn.execute(
+                "SELECT DISTINCT source FROM listings "
+                f"WHERE is_active=1 AND last_seen_at < ?{only}", (cutoff, *params)).fetchall():
+            n += conn.execute(
+                "UPDATE listings SET is_active=0 "
+                f"WHERE is_active=1 AND last_seen_at < ? AND source IS ?{only}",
+                (unseen_cutoff(conn, source, days), source, *params),
+            ).rowcount
         conn.commit()
     finally:
         conn.close()
@@ -582,7 +633,9 @@ _PIN_MOVE_DEG = 0.0002
 
 # The row upsert_listing finds for a listing it is about to write. _pin_moved
 # reads lat/lng/coords_source at 2–4; the price history reads 5–6.
-_EXISTING_COLS = "id, district, lat, lng, coords_source, price_eur, scraped_at, size_m2, rooms"
+# address_raw is 9, description 10.
+_EXISTING_COLS = ("id, district, lat, lng, coords_source, price_eur, scraped_at, size_m2, rooms, "
+                  "address_raw, description")
 
 
 def _pin_moved(existing, lat, lng) -> bool:
@@ -592,6 +645,14 @@ def _pin_moved(existing, lat, lng) -> bool:
         return True
     return (abs(old_lat - lat) > _PIN_MOVE_DEG
             or abs(old_lng - lng) > _PIN_MOVE_DEG)
+
+
+def _fuller_text(old: str | None, new: str | None) -> bool:
+    """Whether a description is the whole ad where only its short card text
+    was stored: half as long again, within the 4,000 characters Claude is sent
+    (llm_enrichment.description_request). A small edit isn't worth a new read."""
+    old, new = (old or "").strip()[:4000], (new or "").strip()[:4000]
+    return bool(old) and len(new) >= 1.5 * len(old)
 
 
 _SCHEMA_CHECKED: set = set()
@@ -628,6 +689,8 @@ def upsert_listing(data: dict):
             _ensure_enrichment_columns(conn)
             _ensure_market_columns(conn)
             _ensure_price_history(conn)
+            if _has_table(conn, "location_scores"):
+                _ensure_location_columns(conn)      # _address_moved reads geo_precision
             _SCHEMA_CHECKED.add(schema_key)
         # If a row already exists with this URL (e.g. a prior slug-URL variant
         # that _dedupe_canonical_urls rewrote to the canonical form), reuse its
@@ -701,18 +764,37 @@ def upsert_listing(data: dict):
             # A pin needs no geocode: back to the front of Location IQ's queue.
             conn.execute("UPDATE listings SET location_tried_at=NULL WHERE id=?",
                          (data["id"],))
+        # A street address in place of a vague one ("Petržalka, Bratislava"
+        # from the list page): Location IQ locates the flat again. A portal's
+        # pin outranks any address.
+        elif (existing and not has_pin and existing[4] != "listing"
+                and _address_moved(conn, data["id"], existing[9], data.get("address_raw"))):
+            conn.execute("UPDATE listings SET location_tried_at=NULL WHERE id=?",
+                         (data["id"],))
+        # The full ad after its card text: parking, balcony and condition are
+        # read again (modules/description_enrichment).
+        if existing and _fuller_text(existing[10], data.get("description")):
+            conn.execute("UPDATE listings SET desc_parsed=0 WHERE id=?", (data["id"],))
         # A district arriving for a row that had none: its score is stale.
         if (existing and not (existing[1] or "").strip()
                 and (data.get("district") or "").strip()):
             _drop_cashflow_score(conn, data["id"])
+        # A district corrected to a place with another rent ("Košice" on the
+        # card, "Košice I" on the page): scored again there.
+        elif existing and (data.get("district") or "").strip():
+            from engine.financial import match_rent_key
+            kw = _market_kw(market)
+            if match_rent_key(data["district"], **kw) != match_rent_key(existing[1], **kw):
+                _drop_cashflow_score(conn, data["id"])
         # A corrected size or room count (a portal's 55 m² that was 65 m²):
-        # the rent, the price per m² and the grade all move with it.
+        # the rent, the price per m² and the grade all move with it. So does
+        # a room count the row had none of.
         if existing:
             new_size, old_size = data.get("size_m2") or 0, existing[7] or 0
             new_rooms, old_rooms = data.get("rooms"), existing[8]
             if ((new_size > 0 and old_size > 0 and abs(new_size - old_size) > 0.5)
-                    or (new_rooms is not None and old_rooms is not None
-                        and float(new_rooms) != float(old_rooms))):
+                    or (new_rooms is not None
+                        and (old_rooms is None or float(new_rooms) != float(old_rooms)))):
                 _drop_cashflow_score(conn, data["id"])
         # A new asking price: log it, and re-score at the new price (a cut
         # can turn a WHITE into a YELLOW — that is the alert worth having).

@@ -183,7 +183,7 @@ def test_benesov_u_prahy_is_okres_benesov(tmp_path, no_medians):
         assert rpcz.okres_for_district(d) == "Benešov"
         assert rpcz.kraj_for_district(d) == "STC"
     # Other "Benešov nad / u X" places are still not okres Benešov.
-    assert rpcz.okres_for_district("Benešov nad Ploučnicí") is None
+    assert rpcz.okres_for_district("Benešov nad Ploučnicí") == "Děčín"
     assert rpcz.okres_for_district("Benešov u Testova") is None
     assert rpcz.okres_for_district("Benešov nad Ploučnicí, okres Děčín") == "Děčín"
     f = tmp_path / "m.csv"

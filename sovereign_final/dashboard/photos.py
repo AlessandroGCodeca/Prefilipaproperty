@@ -129,7 +129,7 @@ def _photo(url: str) -> bytes:
 
 def listing_photo(url: str) -> bytes | None:
     """The photo at `url` as a small JPEG, or None (no address, a refusal,
-    not a picture, or a failure in the last FAIL_TTL_S seconds)."""
+    not a picture, broken off halfway, or a failure in the last FAIL_TTL_S seconds)."""
     if not url:
         return None
     with _lock:
@@ -138,7 +138,9 @@ def listing_photo(url: str) -> bytes | None:
         return None
     try:
         return _photo(url)
-    except NoPhoto:
+    # Not NoPhoto alone: a download cut off halfway, an address no parser
+    # takes or a damaged file raises its own error, which closed the card.
+    except Exception:
         with _lock:
             _failed[url] = time.monotonic()
         return None

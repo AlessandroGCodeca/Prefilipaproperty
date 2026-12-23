@@ -217,6 +217,14 @@ def _no_real_telegram(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _online(monkeypatch):
+    """A run looks up the portals' names to see whether there is internet
+    (scheduler.online): no test does. One about being offline replaces this."""
+    import scheduler
+    monkeypatch.setattr(scheduler, "online", lambda market_codes: True)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_auction_register(monkeypatch):
     """No test reads the notaries' auction register; one about it passes its
     own `get` to modules/auctions_sk."""

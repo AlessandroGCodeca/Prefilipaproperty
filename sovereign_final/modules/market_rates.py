@@ -202,7 +202,8 @@ def refresh(force: bool = False, get=None, now: datetime | None = None) -> list[
             errors[market] = {"error": redact(why)[:300], "at": now.isoformat()}
             fetched = True
             continue
-        errors.pop(market, None)
+        if errors.pop(market, None):
+            fetched = True              # written even when there's no key to read with
         if got is None:
             continue
         got["fetched_at"] = now.isoformat()

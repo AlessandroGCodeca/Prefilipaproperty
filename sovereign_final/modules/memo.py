@@ -331,7 +331,9 @@ def build_memo_pdf(l: dict, *, price_history: dict | None = None,
                   sro_rate_premium=(l["sro_rate_used"] - rate
                                     if l.get("sro_rate_used") is not None and rate else None),
                   sro_running_cost=(l["sro_running_cost_monthly"] * 12
-                                    if l.get("sro_running_cost_monthly") is not None else None))
+                                    if l.get("sro_running_cost_monthly") is not None else None),
+                  # The fee the score used: the building's real one once entered.
+                  hoa_override=l.get("hoa_monthly"))
         kw = {k: v for k, v in kw.items() if v is not None}
         res = {s: project_irr(price, size, l.get("district") or "", structure=s, **kw, **mk)
                for s in ("PERSONAL", "SRO")}

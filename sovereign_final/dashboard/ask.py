@@ -91,7 +91,7 @@ def render(l: dict, demo: bool, cz: bool, deal_score=None, deal_grade=None) -> N
         k = _key(lid, q, facts)
         if access.refuse():
             return
-        if k not in answers:
+        if not (answers.get(k) or (q, None))[1]:      # never asked, or Claude didn't answer
             with st.spinner("Claude čte kartu…" if cz else "Claude is reading the card…"):
                 answers[k] = (q.strip(), ask_about_flat(q, facts))
         st.session_state[f"ask_last_{lid}"] = k

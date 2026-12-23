@@ -30,8 +30,9 @@ def render(v) -> None:
         st.caption(("Classes as they were on those days (daily snapshots)." if exact else
                     "Approximate: snapshots don't reach back that far yet, so the cohort is the "
                     "flats first seen in the window with the class they have now.")
-                   + f" Gone: off the portals, or unseen for {backtest.GONE_AFTER_DAYS}+ days — "
-                     "most are sold, some withdrawn.")
+                   + " Gone: the dashboard retired it (its page said so, or 21 days unseen) — most "
+                     f"are sold, some withdrawn. A flat only unseen for {backtest.GONE_AFTER_DAYS}+ "
+                     "days is left out: its portal may just not have answered.")
     else:
         st.info("No flats in that window yet.")
 
@@ -66,7 +67,7 @@ def render(v) -> None:
                 backtest.add_sold_price(market, district, size, price, when, source=source)
                 st.rerun()
             except ValueError as e:
-                st.warning(str(e).capitalize() + ".")
+                st.warning(str(e)[:1].upper() + str(e)[1:] + ".")
     n = len(backtest.sold_prices())
     if n:
         st.caption(f"{n} sold price(s) on record.")
