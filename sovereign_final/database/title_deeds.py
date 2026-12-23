@@ -3,6 +3,7 @@ database/title_deeds.py — Title deeds (LV, list vlastníctva): check status, t
 parcel data, and the dashboard's LV to-do list.
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import database as _db  # get_conn through the package: tests swap database.get_conn
@@ -331,16 +332,107 @@ def purge_old_lv_texts(days: int) -> dict[str, int]:
     return out
 
 
+def _deed_kinds(text: str) -> list[str]:
+    """The kinds of entry a stored LV reason names ("exekúcia", "záložné
+    právo"), in the screens' own words and in the order they stand there."""
+    from modules.lv_screen import SK_VOCABULARY
+    from modules.lv_screen_cz import VOCABULARY
+    labels = {label for v in (SK_VOCABULARY, VOCABULARY) for label, _, _ in v.rules}
+    return sorted((k for k in labels if k in text), key=text.index)
+
+
+_ERASED = "names erased on request"
+
+
+def _reason_without_names(detail: str | None, status: str | None) -> str | None:
+    """An LV verdict's reason with only the kinds of entry left: the creditor,
+    the quoted entry and Claude's own words go. A reason that quotes no deed
+    ("the listing has no map pin of its own") stays as it is."""
+    detail = detail or ""
+    kinds = _deed_kinds(detail)
+    quotes = kinds or "“" in detail or "[Claude" in detail or "bank lien" in detail
+    if not quotes or _ERASED in detail:
+        return detail or None
+    if detail.startswith("Cooperative flat"):       # the card's badge reads this
+        return f"{detail.split(':')[0]}: no LV of its own ({_ERASED})"
+    number = re.match(r"LV \S+?(?=[: ])", detail)
+    said = {"REJECTED": "LV encumbrance", "PASS": "Clean title", "CLEAN": "Clean title"}.get(
+        status or "", "Not verified")
+    return (f"{number.group() + ': ' if number else ''}{said}"
+            f"{' — ' + ', '.join(kinds) if kinds else ''} ({_ERASED})")
+
+
+def _erase_cached_deeds(conn, row) -> int:
+    """Delete the cadastre's answers kept for this flat: its own LV and its
+    building plot's (owners, addresses, deed text), under whichever spelling
+    of the katastrálne územie each was asked."""
+    import json
+    from kataster_scraper import _norm
+    units = {_norm(str(u)) for u in (row["cadastral_unit_code"], row["cadastral_area"]) if u}
+    deeds = {str(n) for n in (row["lv_number"], row["plot_lv_number"]) if n}
+    wanted = deeds | ({str(row["cadastral_number"])} if row["cadastral_number"] else set())
+    if not units or not wanted:
+        return 0
+    gone = []
+    for key, area, no, register, payload in conn.execute(
+            "SELECT cache_key, cadastral_area, parcel_no, register, result_json "
+            f"FROM cadastre_cache WHERE parcel_no IN ({','.join('?' * len(wanted))})",
+            sorted(wanted)).fetchall():
+        if (register == "LV") != (str(no) in deeds) and str(no) != str(row["cadastral_number"]):
+            continue
+        try:
+            unit = json.loads(payload or "{}").get("cadastral_unit") or {}
+        except ValueError:
+            unit = {}
+        if units & {_norm(str(u)) for u in (area, unit.get("code"), unit.get("name")) if u}:
+            gone.append((key,))
+    conn.executemany("DELETE FROM cadastre_cache WHERE cache_key = ?", gone)
+    return len(gone)
+
+
 def erase_owner_data(listing_id: str) -> dict[str, int]:
     """Remove what names this flat's owners, creditors and seller (a GDPR
     erasure or objection request, or simply data no longer needed): the deed
     text on file, the cadastre's raw answer and Claude's reading of it, the
     execution and court details, and the seller's name and text of a contract
-    draft. The LV verdict and its reason stay, so the deal's history still
-    reads. {table: rows changed}."""
+    draft. The LV verdict and the kinds of entry it rests on stay, so the
+    deal's history still reads. {table: rows changed}.
+
+    A Slovak deed is in the cadastre's cache, Claude's reading and the names
+    of creditors in the listing's own LV columns and the rejection log. The
+    flat keeps its LV number: a later re-check reads the deed again."""
     out = {}
     conn = _db.get_conn()
     try:
+        _ensure_enrichment_columns(conn)
+        row = conn.execute(
+            "SELECT lv_status, lv_detail, lv_summary, lv_soft_flags, lv_number, plot_lv_number, "
+            "cadastral_area, cadastral_unit_code, cadastral_number FROM listings WHERE id = ?",
+            (listing_id,)).fetchone()
+        if row and _has_table(conn, "cadastre_cache"):
+            out["cadastre_cache"] = _erase_cached_deeds(conn, row)
+        if row:
+            soft = row["lv_soft_flags"]
+            if soft and _ERASED not in soft:
+                soft = f"{', '.join(_deed_kinds(soft)) or 'a flagged entry'} ({_ERASED})"
+            new = (_reason_without_names(row["lv_detail"], row["lv_status"]), None, soft)
+            if new != (row["lv_detail"], row["lv_summary"], row["lv_soft_flags"]):
+                out["listings"] = conn.execute(
+                    "UPDATE listings SET lv_detail = ?, lv_summary = ?, lv_soft_flags = ? "
+                    "WHERE id = ?", (*new, listing_id)).rowcount
+        if _has_table(conn, "rejections_log"):
+            out["rejections_log"] = 0
+            for rid, reason, detail in conn.execute(
+                    "SELECT id, reason, detail FROM rejections_log WHERE listing_id = ?",
+                    (listing_id,)).fetchall():
+                # A reason in Claude's words may name a creditor too.
+                plain = (reason if reason in ("LV_RISK", "DEBT_FLAG", None, "")
+                         or _deed_kinds(reason) == [reason] else "LV_RISK")
+                short = _reason_without_names(detail, "REJECTED")
+                if (plain, short) != (reason, detail or None):
+                    out["rejections_log"] += conn.execute(
+                        "UPDATE rejections_log SET reason = ?, detail = ? WHERE id = ?",
+                        (plain, short, rid)).rowcount
         if _has_table(conn, "lv_documents"):
             out["lv_documents"] = conn.execute(
                 "DELETE FROM lv_documents WHERE listing_id = ?", (listing_id,)).rowcount

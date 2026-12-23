@@ -370,3 +370,80 @@ def test_stored_czech_verdicts_are_read_again_once(full_db):
     got = dict(conn.execute("SELECT id, lv_status FROM listings").fetchall())
     conn.close()
     assert got == {"p": "PENDING", "r": "PENDING", "x": "REJECTED", "n": "PASS"}
+
+
+# ── Erasing the owners' data of a Slovak flat ────────────────────────────────
+def _database_text(database):
+    conn = database.get_conn()
+    try:
+        return "\n".join(conn.iterdump())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("claude", [False, True])
+@pytest.mark.parametrize("part_c,status", [
+    ("1 V 1/2019 - Záložné právo v prospech Dlžoš Peter, nar. 1.1.1960", "REJECTED"),
+    ("1 Vecné bremeno - právo prechodu v prospech Dlžoš Peter, prístup k pozemku", "PASS"),
+    ("Žiadosť Dlžoš Peter o vrátenie", "UNVERIFIED"),
+])
+def test_erasing_a_slovak_flat_leaves_no_name(full_db, monkeypatch, part_c, status, claude):
+    import database
+    import kataster_scraper as ks
+    from modules import debt_bot
+    from tests.conftest import make_listing
+    deed = sk(part_c)
+    for lid, area in (("e1", "Petržalka"), ("e2", "Nitra")):
+        database.upsert_listing(make_listing(lid))
+        database.set_flat_lv(lid, "4521", area)
+    # The cadastre answers with the unit's code and name, however it was asked.
+    codes = {"Petržalka": 804959, "804959": 804959, "Nitra": 840459}
+    monkeypatch.setattr(ks, "resolve_cadastral_unit", lambda a: {
+        "code": codes[a], "name": "Petržalka" if codes[a] == 804959 else "Nitra"})
+    monkeypatch.setattr(ks, "fetch_lv_text", lambda no, code: (
+        deed if code == 804959 else sk().replace("Novák Ján", "Cudzí Karol")))
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: claude)
+    monkeypatch.setattr(debt_bot, "claude_analyze_lv", lambda text, **k: None if "Cudzí" in text else {
+        "risk_level": "HIGH" if status == "REJECTED" else "LOW",
+        "is_safe_to_proceed": status != "REJECTED",
+        "flags": ["Lien of Dlžoš Peter"], "summary": "Novák Ján owes Dlžoš Peter."})
+    ks.enrich_lv("804959", "4521")          # asked by the unit's code before
+    debt_bot.reverify("e1")
+    debt_bot.reverify("e2")
+    want = "PASS" if claude and status == "UNVERIFIED" else status
+    assert database.get_lv_row("e1")["lv_status"] == want
+    assert "Dlžoš" in _database_text(database) and "Novák" in _database_text(database)
+
+    got = database.erase_owner_data("e1")
+    left = _database_text(database)
+    assert "Dlžoš" not in left and "Novák" not in left
+    assert "Cudzí Karol" in left                     # the other flat's deed stays
+    assert got["cadastre_cache"] == 2 and got["listings"] == 1
+    assert database.get_lv_row("e1")["lv_status"] == want
+    if status == "REJECTED" and not claude:
+        assert "záložné právo" in left               # what it rests on still reads
+    assert sum(database.erase_owner_data("e1").values()) == 0
+
+
+def test_erasing_keeps_a_reason_that_quotes_no_deed(full_db):
+    import database
+    from tests.conftest import make_listing
+    database.upsert_listing(make_listing("e1"))
+    why = "No title deed read — the listing has no map pin of its own to find its building by."
+    database.set_lv_status("e1", "UNVERIFIED", "", why)
+    database.erase_owner_data("e1")
+    assert why in _database_text(database)
+
+
+def test_erasing_removes_the_building_plots_owners(full_db):
+    import database
+    import kataster_scraper as ks
+    from tests.conftest import make_listing
+    database.upsert_listing(make_listing("e1"))
+    database.set_parcel_data("e1", "Petržalka", "1234/5", 804959, 900)
+    r = ks._new_result({"cadastral_area": "804959", "parcel_no": "1234/5", "register": "C"})
+    r.update(status="OK", owners=[{"name": "Novák Ján"}],
+             cadastral_unit={"code": 804959, "name": "Petržalka"})
+    ks._cache_put("804959|1234/5|C", r)
+    assert database.erase_owner_data("e1")["cadastre_cache"] == 1
+    assert "Novák" not in _database_text(database)

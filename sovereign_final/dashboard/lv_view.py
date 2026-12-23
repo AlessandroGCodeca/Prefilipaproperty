@@ -102,7 +102,9 @@ def render_erase(l, disabled: bool = False) -> None:
         from modules.backup import retention_text
         st.caption("Deletes the stored deed text, the cadastre's answer, Claude's reading of it, "
                    "the execution and court details, and the seller's name in a contract draft. "
-                   "The LV verdict stays. Backups keep the old data until they are pruned "
+                   "The LV verdict and the kinds of entry behind it stay, and so does the flat's "
+                   "LV number: a later re-check reads a Slovak deed from the cadastre again — "
+                   "clear the number on the card if it shouldn't. Backups keep the old data until they are pruned "
                    f"({retention_text()}). An owner who asks you to erase their data: do "
                    "this, then reply within a month, and say how long the backups keep it.")
         from dashboard import access

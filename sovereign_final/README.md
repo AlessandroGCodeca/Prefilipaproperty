@@ -1171,8 +1171,11 @@ expanders: **Imprint**, **Privacy notice** and **Terms of use**
 (and `OPERATOR_VAT_ID`, `OPERATOR_PHONE`) from `.env`; a missing one shows as
 "not set". The texts are a draft for this code: have a lawyer read them
 before anyone else uses the dashboard. A card's **🗑 Erase owners' data**
-removes one flat's deed text, the cadastre's answer, Claude's reading and a
-draft's seller (an owner's erasure request); the LV verdict stays.
+removes one flat's deed text, the cadastre's answer, Claude's reading, the
+names in the verdict's reason and a draft's seller (an owner's erasure
+request); the LV verdict and the kinds of entry behind it stay, and so does
+the LV number — clear it too if the next re-check shouldn't read the deed
+again.
 
 - Contract drafts are **DRAFT ONLY** — no legal validity
 - Always use **Notárska úschova** for fund transfers
