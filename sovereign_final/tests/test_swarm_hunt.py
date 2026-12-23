@@ -209,3 +209,26 @@ def test_read_it_now_says_when_the_scoring_failed(db, monkeypatch):
     monkeypatch.setitem(find.READERS, "topreality.sk",
                         ("Topreality.sk", lambda url: make_listing("x9", url=url)))
     assert "couldn't be scored" in find.read_now("https://www.topreality.sk/a.html")
+
+
+def test_a_retry_named_across_the_clock_change_is_the_hour_the_clock_shows(monkeypatch):
+    """25 October 2026: 02:30 summer time plus an hour is 02:30 winter time."""
+    import scheduler
+    from datetime import datetime, timezone
+    from modules import pipeline_state
+    now = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc).astimezone(scheduler.TZ)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+    stored = {}
+    monkeypatch.setattr(scheduler, "datetime", Clock)
+    monkeypatch.setattr(pipeline_state, "read_status", lambda *a: None)
+    monkeypatch.setattr(pipeline_state, "write_status",
+                        lambda status, *a, **k: stored.update(status))
+    scheduler._record_offline("sk", "06:00")
+    assert stored["next_retry_at"] == "2026-10-25T02:40:00+02:00"
+    monkeypatch.setattr(scheduler, "OFFLINE_RETRY", scheduler.RETRY_AFTER)
+    scheduler._record_offline("sk", "06:00")
+    assert stored["next_retry_at"] == "2026-10-25T02:30:00+01:00"

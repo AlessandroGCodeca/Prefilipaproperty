@@ -531,7 +531,13 @@ def run_debt_filter(progress_callback=None, market: str | None = None,
                 continue
             pending[i] = row
             again = (row.get("lv_status") or "") in ("PASS", "CLEAN")
-            checks[i] = _check(row, refresh=again)
+            try:
+                checks[i] = _check(row, refresh=again)
+            except Exception as e:
+                # The loop below takes this one by itself: raised here, it lost
+                # every verdict already read.
+                log.warning(f"  ⚠️  LV check of {row['id']}: {type(e).__name__}: {str(e)[:120]}")
+                continue
             found = checks[i].get("parcel")
             basis[i] = _inputs({**row, "cadastral_area": found["cadastral_area"]} if found else row)
         need = [i for i, c in enumerate(checks) if c is not None and _wants_claude(c)]

@@ -788,3 +788,27 @@ def test_a_czech_banks_pledge_printed_under_its_mortgage_names_no_one(verdict):
     assert [e["blocking"] for e in bank] == [False]
     private = screen_lv_cz(lien.format("Malý Petr, Hlavní 1, Brno"))
     assert [e["blocking"] for e in private] == [True]
+
+
+def test_one_flat_that_raises_costs_the_daily_run_no_other_verdict(cadastre, monkeypatch):
+    import database
+    from modules import debt_bot
+    from tests.conftest import make_listing
+    database.upsert_listing(make_listing("f2"))
+    cadastre["answer"] = sk()
+    real, order, tried = debt_bot.check_listing, debt_bot.get_pending_lv, []
+
+    def check(row, **kw):
+        if row["id"] == "f2":
+            tried.append(1)
+            if len(tried) == 1:
+                raise RuntimeError("broken pin")
+        return real(row, **kw)
+    monkeypatch.setattr(debt_bot, "check_listing", check)
+    monkeypatch.setattr(debt_bot, "get_pending_lv",
+                        lambda **k: sorted(order(**k), key=lambda r: r["id"]))
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: True)
+    monkeypatch.setattr(debt_bot, "ask_json_many", lambda asks: [None for _ in asks])
+    monkeypatch.setattr(debt_bot, "claude_analyze_lv", lambda *a, **k: None)
+    debt_bot.run_debt_filter(batch=True)
+    assert _status() == "PASS" and _status("f2") == "UNVERIFIED"

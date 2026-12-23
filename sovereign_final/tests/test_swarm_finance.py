@@ -92,6 +92,7 @@ def test_a_flat_with_a_bad_date_can_be_corrected_and_removed(full_db):
     at.text_input(key="pf_bad_bought_on").set_value("15.3.2024")
     next(b for b in at.button if b.label == "💾 SAVE").click().run()
     assert not at.exception and get_owned_flats()[0]["bought_on"] == "2024-03-15"
+    at.checkbox(key="pf_sure_bad").check().run()        # removing a flat asks first
     at.button(key="pf_del_bad").click().run()
     assert not at.exception and get_owned_flats() == []
 

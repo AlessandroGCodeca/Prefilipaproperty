@@ -595,7 +595,7 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
                        f"❌{s['rejected']} ⏳{s['pending']}")
         except Exception as e:
             log.error(f"Stats: {e}")
-    elapsed = (end - start).seconds // 60
+    elapsed = int((end - start).total_seconds()) // 60
     failed = [st["step"] for st in status["steps"] if not st["ok"]]
     log.info("=" * 60)
     if ok:
@@ -613,7 +613,7 @@ def run_pipeline(trigger: str = "06:00", holder: str | None = None,
         if error == OFFLINE:            # not an attempt at the portals: not counted
             attempt -= 1
             status["attempt"] = attempt
-        retry = (end + (OFFLINE_RETRY if error == OFFLINE else RETRY_AFTER)
+        retry = (TZ.normalize(end + (OFFLINE_RETRY if error == OFFLINE else RETRY_AFTER))
                  if attempt < MAX_ATTEMPTS else None)
         if holder and holder != "scheduler":   # ▶ RUN EVERYTHING: no scheduler may be running to retry
             then = "Click ▶ RUN EVERYTHING to try again."
@@ -675,7 +675,7 @@ def _record_offline(market: str, trigger: str) -> bool:
     status = {"slot": slot, "attempt": prev.get("attempt", 0) if same else 0,
               "trigger": trigger, "holder": "scheduler", "state": "failed",
               "started_at": now.isoformat(), "finished_at": now.isoformat(),
-              "error": OFFLINE, "next_retry_at": (now + OFFLINE_RETRY).isoformat(),
+              "error": OFFLINE, "next_retry_at": TZ.normalize(now + OFFLINE_RETRY).isoformat(),
               "steps": [], "summary": ""}
     if market != "sk":
         status["market"] = market
@@ -715,7 +715,7 @@ def _record_failure(market: str, trigger: str, holder: str | None, error: str) -
         attempt = prev.get("attempt", 1)          # the crashed run counted itself
     else:
         attempt = prev.get("attempt", 0) + 1 if prev.get("slot") == slot else 1
-    retry = now + RETRY_AFTER if attempt < MAX_ATTEMPTS else None
+    retry = TZ.normalize(now + RETRY_AFTER) if attempt < MAX_ATTEMPTS else None
     status = {"slot": slot, "attempt": attempt, "trigger": trigger,
               "holder": holder or "scheduler", "state": "failed",
               "started_at": prev.get("started_at") if crashed else now.isoformat(),
