@@ -486,13 +486,13 @@ def of_row(row) -> str:
 
 # ── Tax tables ───────────────────────────────────────────────────────────────
 def tax_rules(year: int | None = None, market: str = DEFAULT_MARKET) -> dict:
-    """A market's tax table for `year` (default config.TAX_YEAR): that year's
+    """A market's tax table for `year` (default config.tax_year()): that year's
     own, or the latest earlier one — as config.tax_rules does for Slovakia.
     Carries "year", "requested", "stale" and "market"."""
     m = get(market)
     if m.is_sk:
         return {**config.tax_rules(year), "market": "sk"}
-    requested = int(year or config.TAX_YEAR)
+    requested = int(year or config.tax_year())
     known = sorted(m.tax_year_rules)
     if not known:
         raise LookupError(f"no tax table for {m.name} yet")
