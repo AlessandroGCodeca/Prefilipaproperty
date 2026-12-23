@@ -70,7 +70,8 @@ def _need(value, what: str, market, where: str = "markets.py"):
 # the room-adjusted benchmark, the rent fallbacks). A stored score from an
 # older model is redone on the next scoring run
 # (database.requeue_scores_from_older_model).
-SCORING_MODEL_VERSION = 8   # 8: s.r.o. tax — 7 % dividend, the minimum tax, depreciation; the
+SCORING_MODEL_VERSION = 9   # 9: the s.r.o.'s loss in the year of the sale is set against the gain
+#   8: s.r.o. tax — 7 % dividend, the minimum tax, depreciation; the
 #      +2 pp stress stored for both structures; the cash-flow flag follows
 #      the recommended structure (audit of 12 Nov 2026, findings 4 and 5)
 #   7: 2026 Slovak tax bands, rental taxed on top of OTHER_ANNUAL_INCOME (audit 2)
@@ -688,6 +689,20 @@ def is_industrial_zone(district: str, market: str = "sk") -> bool:
     return any(z in key for z in _rent_premiums(market)[0])
 
 
+def investor_cap_applies(properties_owned: int | None = None,
+                         on: str | None = None, market: str = "sk") -> bool:
+    """Whether the investor LTV cap holds for your next purchase (default_ltv)."""
+    owned = PROPERTIES_OWNED if properties_owned is None else properties_owned
+    investor = owned >= 2
+    if _sk(market):
+        investor_from = INVESTOR_LTV_FROM
+    else:
+        m = markets.get(market)
+        investor_from = _need(m.investor_ltv_from, "investor LTV start date", market)
+        investor = investor or bool(m.lending_rules.get("rental_is_investment"))
+    return investor and (on or datetime.now(timezone.utc).date().isoformat()) >= investor_from
+
+
 def default_ltv(properties_owned: int | None = None,
                 on: str | None = None, market: str = "sk") -> float:
     """The LTV a bank will lend at for your next purchase.
@@ -697,22 +712,16 @@ def default_ltv(properties_owned: int | None = None,
     Czechia: ČNB's investment-mortgage limit (markets.py) applies to a 3rd+
     property and to any property bought to let — every purchase this tool
     scores — from 1 Apr 2026. `on` is an ISO date (default today) so tests
-    can sit either side of it.
+    can sit either side of it. The cap is a maximum: your own LTV_RATIO, when
+    it is lower, stays.
     """
-    owned = PROPERTIES_OWNED if properties_owned is None else properties_owned
-    investor = owned >= 2
     if _sk(market):
-        ltv, ltv_investor, investor_from = LTV_RATIO, LTV_RATIO_INVESTOR, INVESTOR_LTV_FROM
+        ltv, ltv_investor = LTV_RATIO, LTV_RATIO_INVESTOR
     else:
         m = markets.get(market)
         ltv = _need(m.ltv_ratio, "LTV limit", market)
         ltv_investor = _need(m.ltv_ratio_investor, "investor LTV limit", market)
-        investor_from = _need(m.investor_ltv_from, "investor LTV start date", market)
-        investor = investor or bool(m.lending_rules.get("rental_is_investment"))
-    today = on or datetime.now(timezone.utc).date().isoformat()
-    if investor and today >= investor_from:
-        return ltv_investor
-    return ltv
+    return min(ltv, ltv_investor) if investor_cap_applies(properties_owned, on, market) else ltv
 
 
 def _money(v: float, market: str = "sk", decimals: int = 0, plus: bool = False,
@@ -1174,7 +1183,11 @@ def loan_schedule(principal: float, rate: float, years: int,
 
 def irr(cash_flows: list[float]) -> float | None:
     """Annual internal rate of return of yearly cash flows (t=0 first), by
-    bisection. None when there is no sign change to solve for."""
+    bisection. None when there is no sign change to solve for, or a flow is
+    not a number (every comparison below would be False, and the search would
+    end at its upper limit)."""
+    if any(not math.isfinite(c) for c in cash_flows):
+        return None
     if not cash_flows or cash_flows[0] >= 0 or all(c <= 0 for c in cash_flows):
         return None
 
@@ -1253,7 +1266,7 @@ def project_irr(price_eur: float, size_m2: float, district: str, *,
     exit_tax is the whole extra tax the sale causes that year.
     Appreciation is not modelled anywhere else; this is the one place it shows.
 
-    `ltv` / `rate` are the personal terms; the s.r.o. borrows on its own
+    `ltv` / `rate` / `reset_rate` are the personal terms; the s.r.o. borrows on its own
     (sro_financing) and pays its running cost every year, growing with
     cost_inflation and deductible. Every year is taxed under the tax_year
     table — later years' rules are not known yet. `market` picks every
@@ -1280,6 +1293,9 @@ def project_irr(price_eur: float, size_m2: float, district: str, *,
     rules = tax_rules(tax_year) if sk else markets.tax_rules(tax_year, mkt)
     running = setup = 0.0
     if structure == "SRO":
+        # The rate after a fixation is a personal one too: same premium on it.
+        if reset_rate is not None:
+            reset_rate = sro_financing(ltv, reset_rate, sro_ltv, sro_rate_premium, **_mkw(mkt))[1]
         ltv, rate = sro_financing(ltv, rate, sro_ltv, sro_rate_premium, **_mkw(mkt))
         running = pick(sro_running_cost, SRO_ANNUAL_RUNNING_COST,
                        "sro_annual_running_cost", "s.r.o. running cost")
@@ -1328,9 +1344,11 @@ def project_irr(price_eur: float, size_m2: float, district: str, *,
                    max(price_eur - depreciated, 0.0))
                if structure == "SRO" else 0.0)
         depreciated += dep
-        op_taxable_s = max(noi - interest - dep - (loan_costs_y if t <= term_years else 0.0), 0.0)
+        # Not floored at 0 (calc_tax_sro does that): a company has one tax base
+        # a year, so an operating loss in the sale's year lowers the taxed gain.
+        op_result_s = noi - interest - dep - (loan_costs_y if t <= term_years else 0.0)
         if t < hold_years:
-            tax = (calc_tax_sro(op_taxable_s, rent_y, rules) if structure == "SRO"
+            tax = (calc_tax_sro(op_result_s, rent_y, rules) if structure == "SRO"
                    else personal_tax(op_taxable_p))
             flows.append(noi - debt - tax)
             continue
@@ -1343,8 +1361,8 @@ def project_irr(price_eur: float, size_m2: float, district: str, *,
             # The company sells at its written-down value: what it deducted
             # over the years comes back as gain.
             gain_s = max(sale_price - exit_costs - (price_eur + acquisition - depreciated), 0.0)
-            op_tax = calc_tax_sro(op_taxable_s, rent_y, rules)
-            all_tax = calc_tax_sro(op_taxable_s + gain_s, rent_y + sale_price, rules)
+            op_tax = calc_tax_sro(op_result_s, rent_y, rules)
+            all_tax = calc_tax_sro(op_result_s + gain_s, rent_y + sale_price, rules)
         else:
             op_tax = personal_tax(op_taxable_p)
             exempt_after = rules["personal_cgt_exempt_years"]

@@ -475,7 +475,8 @@ def render_card(l, v):
                 inv = _an(price, size, district or "", rent_override=rent or None,
                           ltv=inv_ltv,
                           rate=l.get("mortgage_rate_used") or base_rate,
-                          term_years=int(l.get("loan_term_years") or base_term), **mkw(l))
+                          term_years=int(l.get("loan_term_years") or base_term),
+                          hoa_override=l.get("hoa_monthly"), **mkw(l))
                 sts = l.get(f"stress_surplus_{stress_k}")
                 s_sro = stress_k == "sro"
                 inv_s = inv.surplus_sro if s_sro else inv.surplus_personal

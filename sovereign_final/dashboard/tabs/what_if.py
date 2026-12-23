@@ -3,6 +3,8 @@ dashboard/tabs/what_if.py — WHAT-IF / TAX: re-run any listing, or a property
 typed in, with your own price, financing and rent.
 """
 
+import math
+
 import pandas as pd
 import streamlit as st
 
@@ -17,7 +19,7 @@ def render(v) -> None:
     data = v.data
     view_market = v.market
     from engine.financial import (
-        analyse, default_ltv, max_offer_price, project_irr, get_rent_estimate,
+        analyse, investor_cap_applies, max_offer_price, project_irr, get_rent_estimate,
         base_rent_rate,
     )
     from engine.rent_comps import load_live_rates
@@ -104,12 +106,14 @@ def render(v) -> None:
     with w2:
         st.markdown("**FINANCING**")
         investor = st.toggle(f"3rd+ property ({regulator} {inv_ltv:.0%} LTV cap)",
-                             value=default_ltv(**mk) < base_ltv, key=f"wi_inv{sfx}",
+                             value=investor_cap_applies(**mk), key=f"wi_inv{sfx}",
                              help=("From 1 Oct 2026 banks may lend at most 70% on a 3rd-and-"
                                    "subsequent residential property." if sk else
                                    prof.lending_rules.get("investor_note")))
-        cap = inv_ltv if investor else base_ltv
-        wi_ltv = st.slider("LTV %", 0, 90, int(cap * 100), 5, key=f"wi_ltv_{investor}{sfx}") / 100
+        # The regulator's cap, and your own LTV up to it. LTV_RATIO above 80 %
+        # is your word that a bank lends you more (under 36 it may).
+        cap = inv_ltv if investor else max(base_ltv, 0.80)
+        wi_ltv = st.slider("LTV %", 0, 90, min(round(min(base_ltv, cap) * 100), 90), 5, key=f"wi_ltv_{investor}{sfx}") / 100
         if wi_ltv > cap + 1e-9:
             st.warning(f"Above the {cap:.0%} {regulator} cap for this purchase — a bank won't lend this.")
         wi_rate = st.slider("Mortgage rate %", 1.0, 9.0, base_rate * 100, 0.1,
@@ -154,15 +158,25 @@ def render(v) -> None:
         st.info("No rent estimate for this place — type the rent in to run the numbers.")
         return
 
+    # The building's real fee, as the score uses it: a fact of this flat, so not
+    # for another size typed in.
+    fee = None
+    if pick and not v.using_demo and wi_size == pick.get("size_m2"):
+        from database.building import get_building_facts
+        fee = get_building_facts(pk).get("hoa_monthly")
+    if fee:
+        st.caption(f"Building fee {amt(cur, fee, '/mo')}: the real one, from 🏢 Building facts.")
+
     sro_kw = dict(sro_ltv=wi_sro_ltv, sro_rate_premium=wi_sro_prem,
                   sro_running_cost=float(wi_sro_cost))
-    fin = dict(rent_override=wi_rent or None, ltv=wi_ltv, rate=wi_rate, term_years=wi_term,
+    # A rent of 0 is a real figure (a year empty), not "estimate it".
+    fin = dict(rent_override=float(wi_rent), hoa_override=fee, ltv=wi_ltv, rate=wi_rate, term_years=wi_term,
                rooms=wi_rooms or None, hold_years=wi_hold, **sro_kw, **mk)
     r = analyse(wi_price, wi_size, wi_district, **fin)
     # The rate shock and the cash flows show the structure recommended.
     best_sro = r.optimal_structure == "SRO"
     best_tag = "s.r.o." if best_sro else "personal"
-    irr_kw = dict(rent=r.estimated_rent, ltv=wi_ltv, rate=wi_rate, term_years=wi_term,
+    irr_kw = dict(rent=r.estimated_rent, hoa_override=fee, ltv=wi_ltv, rate=wi_rate, term_years=wi_term,
                   hold_years=wi_hold, appreciation=wi_app, rent_growth=wi_rg,
                   exit_cost_rate=wi_exit, **sro_kw, **mk)
     irr_p = project_irr(wi_price, wi_size, wi_district, structure="PERSONAL", **irr_kw)
@@ -311,28 +325,72 @@ def offers_default(base: dict) -> "pd.DataFrame":
     ], columns=OFFER_COLUMNS)
 
 
+def _cell(value, default=None):
+    """A number cell of the editor; one left blank arrives as None or NaN."""
+    if value is None or value == "":
+        return default
+    x = float(value)
+    return x if math.isfinite(x) else default
+
+
+def _read_offer(row: dict) -> dict | None:
+    """One line of the editor, or None when its rate, term or LTV is missing
+    or out of range. Blank fees and costs are 0, a blank fixation is the whole
+    term, a blank rate after it keeps the rate."""
+    try:
+        rate, term, ltv = (_cell(row.get(k)) for k in ("Rate %", "Term (years)", "LTV %"))
+        after = _cell(row.get("Rate after %"))
+        offer = dict(fix=int(_cell(row.get("Fixed for (years)"), 0)) or None,
+                     after=after / 100 if after is not None else None,
+                     fees=_cell(row.get("Fees once"), 0.0),
+                     monthly=_cell(row.get("Monthly costs"), 0.0))
+    except (TypeError, ValueError):
+        return None
+    if None in (rate, term, ltv):
+        return None
+    offer.update(rate=rate / 100, term=int(term), ltv=ltv / 100)
+    if not (0 <= offer["rate"] < 0.5 and 1 <= offer["term"] <= 40 and 0 <= offer["ltv"] <= 1):
+        return None
+    return offer
+
+
+def _bank(row: dict) -> str:
+    name = row.get("Bank")
+    return name.strip() or "—" if isinstance(name, str) else "—"
+
+
+def unread_offers(offers) -> list[str]:
+    """The banks of the lines compare_offers() leaves out. A line with nothing
+    typed in it is not one."""
+    return [_bank(row) for row in offers
+            if any(v is not None and v == v and v != "" for v in row.values())
+            and _read_offer(row) is None]
+
+
 def compare_offers(ctx: dict, offers) -> list[dict]:
     """Each offer worked through the hold: the monthly payment before and
     after its fixation ends, the cash flow in year 1 and in the year after
-    the reset, the cash put in and the IRR — for the structure recommended."""
-    from engine.financial import calc_mortgage, loan_schedule, project_irr
+    the reset, the cash put in and the IRR — for the structure recommended
+    (the s.r.o. on its own loan: sro_financing, as in project_irr)."""
+    from engine.financial import calc_mortgage, loan_schedule, project_irr, sro_financing
     out = []
     for row in offers:
-        try:
-            rate = float(row["Rate %"]) / 100
-            term = int(row["Term (years)"])
-            ltv = float(row["LTV %"]) / 100
-            fix = int(row["Fixed for (years)"] or 0) or None
-            after = row.get("Rate after %")
-            after = float(after) / 100 if after is not None and after == after else None
-            fees = float(row.get("Fees once") or 0)
-            monthly = float(row.get("Monthly costs") or 0)
-        except (TypeError, ValueError, KeyError):
+        offer = _read_offer(row)
+        if offer is None:
             continue
-        if not (0 <= rate < 0.5 and 1 <= term <= 40 and 0 <= ltv <= 1):
-            continue
-        loan = ctx["price"] * ltv
-        sched = loan_schedule(loan, rate, term, fix, after)
+        rate, term, ltv, fix, after, fees, monthly = (
+            offer[k] for k in ("rate", "term", "ltv", "fix", "after", "fees", "monthly"))
+        # What is borrowed: project_irr() below turns the same offer into the
+        # company's terms itself.
+        loan_ltv, loan_rate, loan_after = ltv, rate, after
+        if ctx["structure"] == "SRO":
+            terms = {k: ctx["irr_kw"][k] for k in ("sro_ltv", "sro_rate_premium", "market")
+                     if k in ctx["irr_kw"]}
+            loan_ltv, loan_rate = sro_financing(ltv, rate, **terms)
+            if after is not None:
+                loan_after = sro_financing(ltv, after, **terms)[1]
+        loan = ctx["price"] * loan_ltv
+        sched = loan_schedule(loan, loan_rate, term, fix, loan_after)
         kw = {**ctx["irr_kw"], "ltv": ltv, "rate": rate, "term_years": term}
         res = project_irr(ctx["price"], ctx["size"], ctx["district"], structure=ctx["structure"],
                           fixation_years=fix, reset_rate=after, loan_fees=fees,
@@ -340,8 +398,8 @@ def compare_offers(ctx: dict, offers) -> list[dict]:
         flows, hold = res.cash_flows, res.hold_years
         reset_year = (fix + 1) if fix and after is not None and fix < term else None
         out.append({
-            "Bank": str(row.get("Bank") or "—"),
-            "Payment": calc_mortgage(loan, rate, term) + monthly,
+            "Bank": _bank(row),
+            "Payment": calc_mortgage(loan, loan_rate, term) + monthly,
             "Payment after fixation": (sched[reset_year - 1][3] / 12 + monthly
                                        if reset_year and reset_year <= term else None),
             "Cash flow year 1 /mo": flows[1] / 12 if hold > 1 else None,
@@ -371,6 +429,11 @@ def render_offers(v, ctx: dict) -> None:
                 f'fixation ends; leave it blank to keep the rate. Fees once (processing, valuation) '
                 f'are paid at the start; monthly costs (account, insurance the bank requires) every '
                 f'month. Amounts in {sym}.</div>', unsafe_allow_html=True)
+    if ctx["structure"] == "SRO":
+        prem = ctx["irr_kw"].get("sro_rate_premium") or 0
+        st.caption(f"Worked out as the company's loan: +{prem * 100:.1f} pp on both rates and its "
+                   f"max LTV, as set under FINANCING. If the offers are already for the s.r.o., "
+                   f"set the premium there to 0.")
     edited = st.data_editor(
         offers_default(ctx["base"]), num_rows="dynamic", hide_index=True, width="stretch",
         key=f"wi_offers_{ctx['price']}_{ctx['size']}",
@@ -383,7 +446,11 @@ def render_offers(v, ctx: dict) -> None:
             "Fees once": st.column_config.NumberColumn(min_value=0, step=50),
             "Monthly costs": st.column_config.NumberColumn(min_value=0, step=1),
         })
-    results = compare_offers(ctx, edited.to_dict("records"))
+    typed = edited.to_dict("records")
+    results = compare_offers(ctx, typed)
+    unread = unread_offers(typed)
+    if unread and results:
+        st.warning(f"Left out, because the rate, the term or the LTV is missing: {', '.join(unread)}.")
     if not results:
         st.info("Enter at least one offer with a rate, a term and an LTV.")
         return
