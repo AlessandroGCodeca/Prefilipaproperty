@@ -45,13 +45,26 @@ FLIP_SELL_MONTHS = 3        # months on the market after the work
 
 
 def _num(s: str) -> float | None:
+    """An amount as ads write it: a dot or comma before exactly three digits
+    groups the thousands ("1.200 Kč"), any other marks the decimals."""
+    s = re.sub(r"[.,](?=\d{3}(?!\d))", "", s)
     try:
         return float(s.replace(" ", "").replace(" ", "").replace(",", "."))
     except ValueError:
         return None
 
 
-_PANEL_RE = re.compile(r"(?<!\w)panel\w*|(?<!\w)panelak\w*|(?<!\w)panelov\w*")
+# A panel block: "panelák", "panelový dom", "panelová" — or a bare "panel" only
+# where it names the building ("panel. dom", "konštrukcia: panel", "3+1 panel, …"):
+# not after an adjective or a device.
+# "Indukčný panel", "solárne panely" and "panelové radiátory" say nothing of it.
+_PANEL_RE = re.compile(
+    r"(?<!\w)panelak\w*"
+    r"|(?<!\w)panelov\w*(?!\w|\s+(?:radiator|dver|plot|obklad|kuren|vykurov|vytap|topen|parket))"
+    r"|(?<!\w)panel\.?\s*(?:dom|dum|byt|stavb|budov)"
+    r"|(?<!\w)(?:dom\w?|dum|byt\w?|stavb\w|budov\w|konstrukc\w+|material\w?)\s*[:,\-–(]?\s*"
+    r"(?:je\s+|z\s+)?panelu?(?!\w)"
+    r"|(?<![yi]\s)(?<!lcd\s)(?<!led\s)(?<!tv\s)(?<!\w)panel\s*(?:$|\d|[.,;/|)•\n])")
 _BRICK_RE = re.compile(r"(?<!\w)tehl\w*|(?<!\w)cihl\w*|(?<!\w)tehlov\w*|(?<!\w)cihlov\w*")
 _SKELETON_RE = re.compile(r"(?<!\w)skelet\w*|monolit\w*")
 _INSULATED_RE = re.compile(r"zateplen\w*|revitalizovan\w*|revitalizaci\w*|zateplenim")
@@ -66,8 +79,8 @@ _HEATING = (
     ("gas boiler (building)", re.compile(r"domov\w*\s+kotolna|kotolna\s+v\s+dome|domovni\s+kotelna")),
 )
 _COSTS_RE = re.compile(r"(?:mesacn\w*\s+(?:naklad|poplat|platb)\w*|zalohy|mesicni\s+(?:naklad|poplat)\w*|"
-                       r"poplatky\s+za\s+sluzby)[^0-9]{0,40}?(\d[\d\s ]{0,6}(?:[.,]\d+)?)\s*(?:€|eur|kc)")
-_FUND_RE = re.compile(r"fond\w*\s+(?:oprav|udrzby)[^0-9]{0,30}?(\d[\d\s ]{0,6}(?:[.,]\d+)?)\s*(?:€|eur|kc)")
+                       r"poplatky\s+za\s+sluzby)[^0-9]{0,40}?(\d[\d\s ]{0,6}(?:[.,]\d{3})*(?:[.,]\d+)?)\s*(?:€|eur|kc)")
+_FUND_RE = re.compile(r"fond\w*\s+(?:oprav|udrzby)[^0-9]{0,30}?(\d[\d\s ]{0,6}(?:[.,]\d{3})*(?:[.,]\d+)?)\s*(?:€|eur|kc)")
 _YEAR_RE = re.compile(r"(?:rok\s+(?:vystavby|kolaudacie|vystavby\s+domu)|postaven\w*\s+(?:v\s+roku|roku)|"
                       r"kolaudac\w*)\s*:?\s*((?:18|19|20)\d\d)")
 
@@ -149,9 +162,10 @@ class Flip:
 
 def flip(price: float, size_m2: float, district: str, condition: str | None, rooms=None,
          market: str = "sk", renovation: float | None = None, months: int | None = None,
-         sale_price: float | None = None) -> Flip | None:
+         sale_price: float | None = None, hoa_monthly: float | None = None) -> Flip | None:
     """Buy at `price`, renovate, sell at the district's median for a
-    renovated flat. None without a median for the district."""
+    renovated flat. None without a median for the district. hoa_monthly: the
+    building's real fee when you know it, else the size's estimate."""
     from engine import financial
     from engine.regional_prices import benchmark_median
     mk = {"market": market}
@@ -170,7 +184,7 @@ def flip(price: float, size_m2: float, district: str, condition: str | None, roo
     ltv = financial.default_ltv(**mk)
     rate = financial.MORTGAGE_RATE_PA if market == "sk" else financial.markets.get(market).mortgage_rate_pa
     interest = price * ltv * rate / 12 * months
-    running = (financial.calc_hoa(size_m2, **mk)
+    running = ((hoa_monthly or financial.calc_hoa(size_m2, **mk))
                + financial.property_tax_annual(price, size_m2, district, **mk) / 12) * months
     holding = round(interest + running, 2)
     selling = sale_price * (financial.EXIT_COST_RATE if market == "sk"

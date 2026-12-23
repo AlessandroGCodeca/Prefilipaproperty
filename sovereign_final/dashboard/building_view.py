@@ -85,7 +85,7 @@ def render_building(l: dict, cz: bool, words: bool | None = None) -> None:
     for risk in building_risks(facts, date.today().year):
         st.warning(risk)
     f = flip(l.get("price_eur") or 0, size, l.get("district") or "", cond, rooms=l.get("rooms"),
-             market=market)
+             market=market, hoa_monthly=facts.get("hoa_monthly"))
     if f:
         st.markdown(
             '<div class="muted" style="margin-top:6px">FLIP — buy, renovate, sell '
@@ -177,7 +177,8 @@ def render_short_let(l: dict, cz: bool, words: bool | None = None) -> None:
         + _row("Income tax", amt(l, s.tax_monthly))
         + _row("Surplus a month · long let", f"<b>{amt(l, s.surplus_monthly)}</b> · "
                f"{amt(l, s.long_let_surplus)}")
-        + _row("Beats the long let from", f"{s.break_even_occupancy:.0%} of nights booked"),
+        + _row("Beats the long let from", "never, even fully booked" if s.break_even_occupancy is None
+               else f"{s.break_even_occupancy:.0%} of nights booked"),
         unsafe_allow_html=True)
     st.caption("Replace the rate and occupancy with real figures (Inside Airbnb, AirDNA, a local "
                "manager) in .env: SHORT_LET_<AREA>_ADR / _OCCUPANCY. Check the town's rules "
