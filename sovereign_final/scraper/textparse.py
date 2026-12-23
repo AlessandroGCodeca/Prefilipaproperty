@@ -25,6 +25,8 @@ import unicodedata
 # priestor(y)). See matches_keywords for when a match counts.
 EXCLUDE_KEYWORDS = (
     "prenajom",   # rental
+    "prenajm",    # "prenajmem byt"
+    "podnaj",     # sublet (podnájom, do podnájmu)
     "rodinn",     # rodinný dom = house
     "pozem",      # pozemok/pozemku/pozemky — land plot in any declension
     "zahrad",     # garden / land plot (záhrada)
@@ -56,7 +58,7 @@ EXCLUDE_KEYWORDS = (
 # flat's own listing — as what comes with it ("byt s garážou", "so záhradou")
 # or as its street (Obchodná, Záhradnícka, Skladová).
 ALWAYS_EXCLUDE_KEYWORDS = (
-    "prenajom", "dražb", "nebytov", "zastavan", "hotel", "penzion",
+    "prenajom", "prenajm", "podnaj", "dražb", "nebytov", "zastavan", "hotel", "penzion",
     "administr", "viacúčelov", "viacucelov",
 )
 
@@ -79,6 +81,28 @@ def _fold(text: str) -> str:
 
 
 _ALWAYS_STEMS = frozenset(_fold(k) for k in ALWAYS_EXCLUDE_KEYWORDS)
+
+# The words for a rental. scraper/rentals.py reads the ads they name.
+RENTAL_KEYWORDS = ("prenajom", "prenajm", "podnaj")
+# A flat for sale that can be let, or is let already, is what a buy-to-let
+# buyer looks for: "vhodný na prenájom", "s možnosťou prenájmu", "predaj bytu
+# s prenájomníkom". The word is then no kind of deal.
+_LET_LATER_RE = re.compile(
+    r"(?<![^\W\d_])(?:predaj|predam)[^\W\d_]*(?![^\W\d_]).*$"
+    r"|(?<![^\W\d_])(?:vhodn|idealn|urcen|moznost|vyborn|skvel|vynos)[^\W\d_]*"
+    r"(?:[\s\-–]+[^\W\d_]+){0,3}[\s\-–]+$"
+    r"|(?<![^\W\d_])(?:s|so)[\s\-–]+$", re.S)
+_TENANT_RE = re.compile(r"(?:pre|pod)najom(?:nik|c)")
+# "pri hoteli", "oproti obchodnému centru", "v novej budove": where the flat
+# is, not what it is.
+_NEXT_TO_RE = re.compile(
+    r"(?<![^\W\d_])(?:pri|oproti|vedla|blizko|nedaleko|nad|pod|za|od|k|ku)"
+    r"(?:[\s\-–]+[^\W\d_]+)?[\s\-–]+$")
+_IN_OR_NEXT_TO_RE = re.compile(
+    r"(?<![^\W\d_])(?:v|vo|pri|oproti|vedla|blizko|nedaleko|nad|pod|za|od|k|ku)"
+    r"(?:[\s\-–]+[^\W\d_]+)?[\s\-–]+$")
+_HOTEL_STREET_RE = re.compile(r"(?:hotel|penzion)ov(?:a|ej)(?![^\W\d_])")
+_GARDEN_CITY_RE = re.compile(r"zahradn[^\W\d_]*[\s\-–]+mest")
 
 # The flat itself, as a noun: byt in every case (bytu, byte, bytom, byty,
 # bytov, bytmi, bytoch) and bytík, garsónka/garzónka/garsoniéra, apartmán,
@@ -155,14 +179,27 @@ def _excludes(text: str, m: "re.Match[str]") -> bool:
     follows it ("Predám 3-izbový s garážou"), but not a house ("4-izbový dom s
     garážou"). A street name ("Obchodná ulica", "ul. Skladová", "Záhradnícka
     45") is never the property, nor is "záhradný" when it describes the flat
-    ("Záhradný 2-izbový byt"). ALWAYS_EXCLUDE_KEYWORDS count wherever they are."""
-    if m.group(0) in _ALWAYS_STEMS:
+    ("Záhradný 2-izbový byt"). ALWAYS_EXCLUDE_KEYWORDS count wherever they are,
+    but for a flat for sale that can be let ("vhodný na prenájom") and a flat
+    next to a hotel or on Hotelová street."""
+    stem, start = m.group(0), m.start()
+    if stem in RENTAL_KEYWORDS:
+        return not (_TENANT_RE.match(text, start)
+                    or _LET_LATER_RE.search(text[:start]))
+    if stem in ("hotel", "penzion"):
+        names_flat = (_APARTMENT_NOUN_RE.search(text, 0, start)
+                      or _ROOM_COUNT_RE.search(text, 0, start))
+        return not (names_flat and (_NEXT_TO_RE.search(text[:start])
+                                    or _HOTEL_STREET_RE.match(text, start))
+                    or _is_street_name(text, start))
+    if stem in _ALWAYS_STEMS:
         return True
-    if m.group(0) == "zahrad" and _GARDEN_FLAT_RE.match(text, m.start()):
+    if stem == "zahrad" and (_GARDEN_FLAT_RE.match(text, start)
+                             or _GARDEN_CITY_RE.match(text, start)):
         return False
     if _APARTMENT_NOUN_RE.search(text, 0, m.start()):
         return False
-    if (m.group(0) in _ACCESSORY_STEMS
+    if ((stem in _ACCESSORY_STEMS or _IN_OR_NEXT_TO_RE.search(text[:start]))
             and _ROOM_COUNT_RE.search(text, 0, m.start())
             and not _HOUSE_NOUN_RE.search(text, 0, m.start())):
         return False
@@ -260,22 +297,98 @@ def _is_share_with(rx, folded: str) -> bool:
     return False
 
 
+# Ads that sell nothing (any more). Agencies leave a sold or reserved flat's ad
+# up and put the word at the front or the end of the title; private buyers and
+# swappers post in the sale section, where "Kúpim … 110 000 €" is a budget and
+# not an asking price. A reserved parking space is no reserved flat.
+_STATUS = (r"(?:predan[yeai]|rezervovan[yeai]|rezervacia)(?![^\W\d_])"
+           r"(?!\W+(?:parkov|garaz|stati|miest|mozn))")
+_SLUG_END = r"(?:-r\d+)?(?:\.html|\.php|/|$)"
+_OFF_MARKET_RE = re.compile(
+    r"^\W*" + _STATUS + r"|[|:!(\[,*]\s*" + _STATUS + r"\s*(?:[|:!)\],*]|$)"
+    r"|\s[-–]\s*" + _STATUS + r"|" + _STATUS + r"\W*$"
+    r"|/" + _STATUS + r"|(?<=-)" + _STATUS + r"(?=" + _SLUG_END + r")")
+_WANTED_RE = re.compile(r"(?:^\W*|/)(?:kupim|kupime|hladam|hladame|vymenim|vymenime)(?![^\W\d_])")
+_FOR_SALE_RE = re.compile(r"(?<![^\W\d_])(?:predam|predame|predaj|na predaj)(?![^\W\d_])")
+
+
+def is_off_market(*texts: str) -> bool:
+    """True when a title or URL says the flat is sold or reserved, or that the
+    ad looks for a flat ("Kúpim", "Hľadám", "Vymením" without "predám")."""
+    for t in texts:
+        folded = _fold(t)
+        if _OFF_MARKET_RE.search(folded):
+            return True
+        if _WANTED_RE.search(folded) and not _FOR_SALE_RE.search(folded):
+            return True
+    return False
+
+
+# A house sold by its room count, or a whole block of flats, with none of the
+# EXCLUDE_KEYWORDS in the title: "4-izbová drevostavba", "Predám dom,
+# 4-izbový", "Bytový dom na predaj". "3-izbová novostavba" may well be a flat,
+# and "2-izbový, dom po rekonštrukcii" is one.
+_ROOMS_HOUSE_RE = re.compile(
+    r"(?<![\w.,])[1-9][\s\-–.]*izb[^\W\d_]*[\s\-–.]+(?:[^\W\d_]+[\s\-–.]+)?"
+    r"(?:drevostavb|radovk|usadlost|bungalov|dvojdom|dom(?:u|cek)?(?![^\W\d_]))")
+_ROOMS_IN_HOUSE_RE = re.compile(r"[\s\-–.](?:v|vo|na|s|so|a|po|pri|pred|za)[\s\-–.]")
+_HOUSE_SALE_RE = re.compile(
+    r"^\W*(?:(?:na[\s\-–]+)?preda[jm][^\W\d_]*|ponuk[^\W\d_]*)[\s\-–]+"
+    r"(?:[^\W\d_]+[\s\-–]+)?(?:dom|domu|domcek[^\W\d_]*|dvojdom[^\W\d_]*|radovk[^\W\d_]*"
+    r"|drevostavb[^\W\d_]*|bungalov[^\W\d_]*|usadlost[^\W\d_]*)(?![^\W\d_])"
+    r"|^\W*(?:dom|radovka|drevostavba|bungalov|usadlost)\s*(?:[,;:|–-]|$)")
+_BLOCK_OF_FLATS_RE = re.compile(r"(?<![^\W\d_])bytov(?:y|eho)[\s\-–]+dom(?:u)?(?![^\W\d_])")
+_IN_THE_BLOCK_RE = re.compile(r"(?<![^\W\d_])(?:v|vo|pri|na|do|za)[\s\-–]+(?:[^\W\d_]+[\s\-–]+)?$")
+_FLAT_COUNT_RE = re.compile(r"\d+[\s\-–]+bytov(?![^\W\d_])")
+
+
+def _is_house(title: str) -> bool:
+    """A house or a whole block named without an EXCLUDE_KEYWORDS word. For
+    titles only: a project's URL slug ("dom-nad-jazerom") names its flats."""
+    folded = _fold(title).strip()
+    if folded.startswith(("http", "/")):
+        return False
+    block = _BLOCK_OF_FLATS_RE.search(folded)
+    if block and not _IN_THE_BLOCK_RE.search(folded[:block.start()]):
+        rest = _FLAT_COUNT_RE.sub(" ", folded)
+        if not _APARTMENT_NOUN_RE.search(rest) and not _ROOM_COUNT_RE.search(rest):
+            return True
+    if _APARTMENT_NOUN_RE.search(folded):
+        return False
+    m = _ROOMS_HOUSE_RE.search(folded)
+    if m and not _ROOMS_IN_HOUSE_RE.search(m.group(0)):
+        return True
+    return bool(_HOUSE_SALE_RE.search(folded))
+
+
 def is_excluded_listing(*texts: str) -> bool:
     """True when any of the given strings (title, URL, …) names a
-    non-apartment listing per EXCLUDE_KEYWORDS (see matches_keywords), or
-    the sale of a share of a flat (_SHARE_RE)."""
+    non-apartment listing per EXCLUDE_KEYWORDS (see matches_keywords), a
+    house (_is_house), the sale of a share of a flat (_SHARE_RE), or an ad
+    with no flat for sale in it (is_off_market)."""
+    return is_off_market(*texts) or is_non_apartment(*texts)
+
+
+def is_non_apartment(*texts: str) -> bool:
+    """is_excluded_listing without the sold, reserved and wanted ads."""
     if any(_is_share(_fold(t)) for t in texts):
         return True
-    return matches_keywords(_EXCLUDE_RE, *texts)
+    return any(_is_house(t or "") for t in texts) or matches_keywords(_EXCLUDE_RE, *texts)
 
 
 # "3-izbový", "3 izbový", "3-izb.", "3izb", "3 - izbovy" … (diacritics stripped
 # before matching, so izbový/izbovy both hit).
 # "1,5-izbový" is a room and a half — never 5 rooms. A half room counts as a
 # room (the conservative side of both the rent and the median multipliers).
-_IZB_RE = re.compile(r"(?<![\d.,])([1-6])(?:\s*[.,]\s*(5))?\s*[-–]?\s*izb", re.I)
-# Garsónka / garzónka == studio == 1 room.
-_GARSONKA_RE = re.compile(r"\bgar[sz]onk", re.I)
+# Also "3. izbový" (not "na poschodí 3. Izby …"), "3i" / "3-i", and the count
+# as a word: "dvojizbový", "troj-izbový".
+_IZB_RE = re.compile(
+    r"(?<![\d.,])([1-6])(?:\s*[.,]\s*(5))?"
+    r"(?:\s*[-–]?\s*izb|\s*\.\s*izb(?:ov|ak|\.|\b)|[-–]?i(?![^\W\d_]))"
+    r"|(?<![^\W\d_])(jedno|dvoj|troj|stvor|pat|sest)[\s\-–]*izb", re.I)
+_ROOM_WORDS = {"jedno": 1, "dvoj": 2, "troj": 3, "stvor": 4, "pat": 5, "sest": 6}
+# Garsónka / garzónka / garsoniéra == studio == 1 room.
+_GARSONKA_RE = re.compile(r"\bgar[sz]on(?:k|ier)", re.I)
 
 
 # Plausible apartment floor area. Anything outside this is some other number
@@ -283,8 +396,12 @@ _GARSONKA_RE = re.compile(r"\bgar[sz]onk", re.I)
 APARTMENT_MIN_M2 = 15.0
 APARTMENT_MAX_M2 = 500.0
 
+# A number as an ad writes an area: "58", "46,41", and "1 250" with its
+# thousands set apart — read as "250", a plot became a 250 m² flat. The "01"
+# of a postcode ("851 01 120 m2") is no thousand.
+AREA_NUMBER = r"(?<!\d)(?<!\d[.,])((?:[1-9]\d{0,2}(?:[ \xa0\u202f]\d{3})+|\d{1,4})(?:[.,]\d+)?)"
 # "58 m²", "58m2". The unit is explicit, so this is the trustworthy form.
-_AREA_M2_RE = re.compile(r"(\d{1,4}(?:[.,]\d+)?)\s*m(?:²|2)\b", re.I)
+_AREA_M2_RE = re.compile(AREA_NUMBER + r"\s*m(?:²|2)(?!\w)", re.I)
 # "58 m" with no superscript. Also matches "s 6m logiou" — a 6 m² loggia, not
 # a 6 m² flat — so this form is only consulted after the one above fails.
 # A distance in metres is no area: "300 m od zastávky", "200 m k lesu",
@@ -293,7 +410,7 @@ _AREA_M2_RE = re.compile(r"(\d{1,4}(?:[.,]\d+)?)\s*m(?:²|2)\b", re.I)
 _PRICE_AHEAD = (r"\s*(?:cenu\s*)?\d[\d\s\xa0.,]*(?:(?:tis|mil)[^\W\d_]*\.?\s*)?"
                 r"(?:€|eur|kč|czk|,-)")
 _AREA_BARE_M_RE = re.compile(
-    r"(\d{1,4}(?:[.,]\d+)?)\s*m\b"
+    AREA_NUMBER + r"\s*m\b"
     r"(?!\s*(?:od|k|ku|do|pred|chodze|chôdze|pesi|peši|peso|pešo)\b)"
     r"(?!\s*za\b(?!" + _PRICE_AHEAD + r"))", re.I)
 
@@ -311,29 +428,160 @@ def _not_flat_area_before(text: str) -> bool:
     return bool(_NOT_FLAT_AREA_BEFORE_RE.search(_fold(text)))
 
 
+# What "N m2" measures when one of these is right before it: a garden, terrace
+# or plot, a small space that comes with the flat, or one of its rooms.
+_BIG_ACCESSORY = r"(?:pred)?zahrad(?!nic)|teras|pozem|dvor"
+_SMALL_ACCESSORY = (r"balk|logg|lodz|pivnic|sklep|komor|garaz|stati[ea]|statim|stani|parkov"
+                    r"|obyvac|kuchyn|spaln|loznic|kupeln|koupeln|chodb|predsien")
+_ACCESSORY_BEFORE_RE = re.compile(
+    r"(?P<link>(?<!\w)(?:s|so|se|vratane|vcetne|bez)\s+(?:[^\W\d_]+\s+)?)?"
+    r"(?<!\w)(?:(?P<big>" + _BIG_ACCESSORY + r")|(?:" + _SMALL_ACCESSORY + r"))[^\W\d_]*"
+    r"(?:[\s:(\-–]+(?:s|so|o|vo|je|ma|cca|velk[^\W\d_]*|vymer[^\W\d_]*|rozloh[^\W\d_]*"
+    r"|ploch[^\W\d_]*))*[\s:(\-–]*$")
+# … or right after it, "s 40 m2 terasou".
+_ACCESSORY_AFTER_RE = re.compile(
+    r"\s*(?:velk[^\W\d_]*\s+)?(?:" + _BIG_ACCESSORY + r"|" + _SMALL_ACCESSORY + r")")
+_WITH_BEFORE_RE = re.compile(r"(?:(?<!\w)(?:s|so|se|vratane|vcetne|plus|a)|\+)\s*$")
+# The flat's own: "úžitková plocha bytu 64 m2", "byt má 58 m2", "3-izbový 74
+# m2", "2+kk 54 m2".
+_OWN_AREA_BEFORE_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"(?:uzitkov|podlahov|celkov|obytn)[^\W\d_]*\s+(?:ploch|vymer|rozloh)[^\W\d_]*(?:\s+byt[^\W\d_]*)?"
+    r"|(?:ploch|vymer|rozloh)[^\W\d_]*\s+byt[^\W\d_]*"
+    r"|(?:byt(?:u|e|om)?|gar[sz]on[^\W\d_]*|apartman[^\W\d_]*|mezonet[^\W\d_]*"
+    r"|[1-6][\s\-–.]*izb[^\W\d_]*\.?|[1-6][\s-]?i|\d\s*\+\s*(?:kk|\d))"
+    r"(?:\s+[^\W\d_]+\.?){0,2}"
+    r")[\s:\-–(]*$")
+
+
+def _area_value(number: str) -> float:
+    return float(re.sub(r"[ \xa0\u202f]", "", number).replace(",", "."))
+
+
+def _is_accessory_area(text: str, m: "re.Match[str]", value: float) -> str:
+    """"" when the area at `m` may be the flat's; "with" when the ad says the
+    flat comes with a space of that size, or it is a flat with that space
+    ("byt so záhradou 72 m2" — read as the flat's when nothing else is);
+    "other" when it can only be the garden's, terrace's or plot's
+    ("záhrada 120 m2")."""
+    before = _fold(text[max(0, m.start() - 60):m.start()])
+    hit = _ACCESSORY_BEFORE_RE.search(before)
+    if hit:
+        link = (hit.group("link") or "").split(" ")[0]
+        if link in ("vratane", "vcetne", "bez"):
+            return ""                    # "úžitková plocha vrátane terasy 90 m2"
+        if hit.group("big"):
+            return "with" if link else "other"
+        # No balcony or cellar is this big: "byt s balkónom 64 m2" is the flat.
+        return "" if link and value >= 30 else "with"
+    if (_ACCESSORY_AFTER_RE.match(_fold(text[m.end():m.end() + 40]))
+            and _WITH_BEFORE_RE.search(before)):
+        return "with"
+    return ""
+
+
 def area_from_text(text: str, min_m2: float = APARTMENT_MIN_M2,
-                   max_m2: float = APARTMENT_MAX_M2) -> float:
-    """First plausible apartment area in `text`, or 0.0.
+                   max_m2: float = APARTMENT_MAX_M2, prefer_own: bool = True,
+                   bare_m: bool = True) -> float:
+    """The flat's area in `text`, or 0.0.
 
     Every match is checked against the plausible range rather than just the
     first one, because listings routinely state a balcony or cellar area
     before the flat's own ("1,5-izb. byt s 6m logiou" put a 6 m² flat, priced
-    at €182,000, into the database).
+    at €182,000, into the database). A garden, terrace, garage or plot can be
+    in that range, so of the "N m2" the first one stated as the flat's wins
+    ("úžitková plocha bytu 64 m2"), then the first that is not an accessory's.
+    `prefer_own=False` skips the first rule: on a whole page the flat's own
+    size comes first and other flats follow. `bare_m=False` reads no "N m",
+    which on a whole page is mostly a distance.
     """
     if not text:
         return 0.0
-    for pattern in (_AREA_M2_RE, _AREA_BARE_M_RE):
-        for m in pattern.finditer(text):
-            if pattern is _AREA_BARE_M_RE and _not_flat_area_before(
-                    text[max(0, m.start() - 30):m.start()]):
-                continue
-            try:
-                v = float(m.group(1).replace(",", "."))
-            except ValueError:
-                continue
-            if min_m2 <= v <= max_m2:
-                return v
+    neutral = accessory = 0.0
+    for m in _AREA_M2_RE.finditer(text):
+        v = _area_value(m.group(1))
+        if not min_m2 <= v <= max_m2:
+            continue
+        kind = _is_accessory_area(text, m, v)
+        if kind:
+            if kind == "with":
+                accessory = accessory or v
+        elif not prefer_own or _OWN_AREA_BEFORE_RE.search(
+                _fold(text[max(0, m.start() - 60):m.start()])):
+            return v
+        else:
+            neutral = neutral or v
+    if neutral or accessory:
+        return neutral or accessory
+    for m in _AREA_BARE_M_RE.finditer(text) if bare_m else ():
+        if _not_flat_area_before(text[max(0, m.start() - 30):m.start()]):
+            continue
+        v = _area_value(m.group(1))
+        if min_m2 <= v <= max_m2:
+            return v
     return 0.0
+
+
+# A detail page's labels for the flat's area, in order of preference.
+_AREA_LABELS = (
+    r"úžitkov[áa]\s+plocha", r"podlahov[áa]\s+plocha",
+    r"celkov[áa]\s+plocha", r"obytn[áa]\s+plocha",
+    r"plocha\s+bytu", r"plocha\s+úžitkov[áa]",
+    r"výmera", r"rozloha", r"\bplocha\b",
+)
+# Rendered pages split a label from its value across several lines, hence the
+# wide gap.
+_AREA_LABEL_RES = tuple(
+    re.compile(lbl + r"[^\d]{0,120}" + AREA_NUMBER + r"\s*(?:m²|m2|m\b)", re.I)
+    for lbl in _AREA_LABELS)
+
+
+def area_from_page(text: str) -> float:
+    """The flat's area on a rendered detail page: the first labelled one, then
+    the first "N m²" that is not a garden's, terrace's or plot's."""
+    for rx in _AREA_LABEL_RES:
+        for m in rx.finditer(text or ""):
+            v = _area_value(m.group(1))
+            number = re.compile(re.escape(m.group(1))).search(text, m.start(1))
+            if 15 < v < 500 and not _is_accessory_area(text, number, v):
+                return v
+    return area_from_text(text, min_m2=20.0, max_m2=300.0, prefer_own=False, bare_m=False)
+
+
+# ── What a € figure is not ───────────────────────────────────────────────────
+# A parking space or cellar priced next to the flat ("garážové státie za 18 000
+# €", not "byt s garážou 139 000 €"), the price before a cut, a project's
+# starting price.
+_EXTRA_PRICE_BEFORE_RE = re.compile(
+    r"(?P<link>(?<!\w)(?:s|so|vratane|aj s)\s+(?:[^\W\d_]+\s+)?)?"
+    r"(?<!\w)(?:garaz|stati|parkov|pivnic)[^\W\d_]*"
+    r"(?:[\s:,(\-–]+(?:statie|miesto|v|cene|cena|za|od|je|cca))*[\s:,(\-–]*$")
+_EXTRA_PRICE_MAX = 60_000
+_OLD_PRICE_BEFORE_RE = re.compile(
+    r"(?<!\w)(?:povodn[^\W\d_]*|predtym|znizen[^\W\d_]*(?:\s+[^\W\d_]+){0,2}\s+z(?:o)?)"
+    r"(?:\s+cen[^\W\d_]*)?\W*$")
+_STARTING_PRICE_BEFORE_RE = re.compile(r"(?<!\w)(?:od|uz od)\s*$")
+
+
+def is_other_price(text: str, start: int, value: float) -> bool:
+    """Whether the € figure at `start` is plainly not this flat's asking
+    price: an accessory's, a former one, or a project's "od …"."""
+    before = _fold(text[max(0, start - 60):start])
+    extra = _EXTRA_PRICE_BEFORE_RE.search(before)
+    return bool((extra and not extra.group("link") and value < _EXTRA_PRICE_MAX)
+                or _OLD_PRICE_BEFORE_RE.search(before)
+                or _STARTING_PRICE_BEFORE_RE.search(before))
+
+
+# What a listing says where its price would be (folded text).
+PRICE_ON_REQUEST = (r"(?:dohodou|(?:na\s+)?vyziadani[ea]|(?:info(?:rmacie)?\s+)?v\s+(?:rk|kancelarii)"
+                    r"|v\s+texte)")
+_PRICE_ON_REQUEST_RE = re.compile(r"\s*(?:cena\s*:?\s*)?" + PRICE_ON_REQUEST + r"\W*")
+
+
+def is_price_on_request(heading: str) -> bool:
+    """True when a heading's whole text says the price is on request."""
+    return _PRICE_ON_REQUEST_RE.fullmatch(_fold(heading)) is not None
 
 
 def rooms_from_title(title: str) -> int | None:
@@ -347,6 +595,8 @@ def rooms_from_title(title: str) -> int | None:
         return None
     text = _strip_diacritics(title)
     m = _IZB_RE.search(text)
+    if m and m.group(3):
+        return _ROOM_WORDS[m.group(3).lower()]
     if m:
         return min(int(m.group(1)) + (1 if m.group(2) else 0), 6)
     if _GARSONKA_RE.search(text):

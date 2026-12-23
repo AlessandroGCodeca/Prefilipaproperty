@@ -11,6 +11,7 @@ The only working approach is Playwright (real Chromium), which:
 Install once:  pip install playwright && playwright install chromium
 """
 
+import functools
 import logging
 import hashlib, time, re, json
 from datetime import datetime, timezone
@@ -22,7 +23,10 @@ from database import (
     upsert_listing, init_db, get_fresh_detail_urls, mark_details_enriched,
     touch_listings, deactivate_listings,
 )
-from scraper.textparse import is_excluded_listing
+from scraper.textparse import (
+    area_from_page, area_from_text, is_excluded_listing, is_non_apartment, is_off_market,
+    is_other_price, is_price_on_request,
+)
 from scraper.geo import pin_from_item, pin_from_ld, pin_from_meta
 from scraper.slovak_cases import locative_words
 
@@ -53,8 +57,9 @@ _PRICE_MIN = SALE_PRICE_MIN_EUR
 _PRICE_MAX = 10_000_000
 
 # Prices as rendered: "342 000 €", with any of the space characters the site
-# uses as a thousands separator.
-_PRICE_RE = re.compile(r"(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*€")
+# uses as a thousands separator. Never starting at the 2 of "m2": "70 m2 139
+# 000 €" is not 2 139 000 €.
+_PRICE_RE = re.compile(r"(?<!\d)(?<!m)(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*€")
 
 # The listing's own price is rendered as a heading; every other € figure on the
 # page belongs to the promoted-listings carousel, which is styled body2/noWrap.
@@ -97,15 +102,17 @@ def _price(text: str) -> float:
         return 0.0
 
 
-def _prices_in(text: str) -> list[float]:
-    """Every plausible sale price in `text`, in the order they appear."""
+def _prices_in(text: str, own_only: bool = False) -> list[float]:
+    """Every plausible sale price in `text`, in the order they appear.
+    `own_only` leaves out what is plainly another figure: a parking space's
+    price, a former price, a project's "od …" (textparse.is_other_price)."""
     out: list[float] = []
     for m in _PRICE_RE.finditer(text or ""):
         try:
             v = float(re.sub(r"[\s\xa0  ]", "", m.group(1)))
         except ValueError:
             continue
-        if _is_plausible_price(v):
+        if _is_plausible_price(v) and not (own_only and is_other_price(text, m.start(), v)):
             out.append(v)
     return out
 
@@ -119,7 +126,10 @@ def _prices_in(text: str) -> list[float]:
 _PRICE_ONLY_RE = re.compile(
     r"^\s*(?:cena\s*:?\s*)?"
     r"(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})"
-    r"\s*€\s*$",
+    # "s DPH", "+ provízia" and the like still state this one price. "bez DPH"
+    # does not state what the buyer pays.
+    r"\s*€(?:\s*\(?\s*(?:s|vrátane|vr\.)\s*DPH\s*\)?)?"
+    r"(?:\s*(?:\+|vrátane|s|vr\.)\s*prov[ií]z\w*)?\s*$",
     re.I,
 )
 
@@ -158,7 +168,7 @@ def _fallback_price(text: str, size_m2: float = 0.0, district: str = "") -> floa
     supplies those units' real prices instead. With one or two candidates the
     smaller is a deposit or a per-m² rate, so the sale price is the larger.
     """
-    candidates = _prices_in(text)
+    candidates = _prices_in(text, own_only=True)
     if not candidates or len(set(candidates)) >= _MULTI_PRICE_PAGE_THRESHOLD:
         return 0.0
     from engine.regional_prices import pick_sale_price
@@ -286,7 +296,7 @@ _SLUG_CITIES = (
     "bratislava-v", "bratislava",
     # Košice parts and main
     "kosice-i", "kosice-ii", "kosice-iii", "kosice-iv", "kosice-okolie",
-    "kosice", "tahanovce", "barca", "mestska-cast",
+    "kosice", "tahanovce", "barca",
     # Other major cities
     "zilina", "nitra", "trnava", "trencin", "presov", "banska-bystrica",
     "poprad", "martin", "ruzomberok", "liptovsky-mikulas", "zvolen",
@@ -300,11 +310,19 @@ _SLUG_CITIES = (
     "levoca", "sabinov", "trebisov", "sobrance", "topolcany",
     "zlate-moravce", "vrable", "pezinok", "senec", "malacky", "modra",
     "stupava",
+    "prievidza", "handlova", "sered", "samorin", "nova-dubnica",
+    "dubnica-nad-vahom", "myjava", "ilava", "banska-stiavnica", "vrutky",
+    "gelnica", "medzilaborce", "svidnik", "poltar", "zarnovica",
+    "turcianske-teplice", "stara-tura", "bojnice", "novaky", "holic",
+    "sturovo", "kolarovo", "hurbanovo", "krompachy", "kremnica", "filakovo",
 )
 
 # Map slug-form (no diacritics, hyphens) → diacritic-correct address form.
 # Used to build a clean address_raw / district even when JSON-LD is missing.
 _SLUG_TO_DIACRITIC = {
+    "bratislava-i": "Bratislava I", "bratislava-ii": "Bratislava II",
+    "bratislava-iii": "Bratislava III", "bratislava-iv": "Bratislava IV",
+    "bratislava-v": "Bratislava V",
     "kosice": "Košice", "kosice-i": "Košice I", "kosice-ii": "Košice II",
     "kosice-iii": "Košice III", "kosice-iv": "Košice IV", "kosice-okolie": "Košice-okolie",
     "zilina": "Žilina", "presov": "Prešov", "trencin": "Trenčín",
@@ -329,7 +347,33 @@ _SLUG_TO_DIACRITIC = {
     "nove-mesto-n-vahom": "Nové Mesto nad Váhom",
     "komarno": "Komárno", "nove-zamky": "Nové Zámky", "partizanske": "Partizánske",
     "lucenec": "Lučenec", "sala": "Šaľa", "vrable": "Vráble",
+    "handlova": "Handlová", "sered": "Sereď", "samorin": "Šamorín",
+    "nova-dubnica": "Nová Dubnica", "dubnica-nad-vahom": "Dubnica nad Váhom",
+    "banska-stiavnica": "Banská Štiavnica", "vrutky": "Vrútky",
+    "svidnik": "Svidník", "poltar": "Poltár", "zarnovica": "Žarnovica",
+    "turcianske-teplice": "Turčianske Teplice", "stara-tura": "Stará Turá",
+    "novaky": "Nováky", "holic": "Holíč", "sturovo": "Štúrovo",
+    "kolarovo": "Kolárovo", "filakovo": "Fiľakovo",
 }
+
+
+def _kosice_part_in_slug(slug: str) -> str:
+    """Košice's city part named in a slug that names Košice, or "". The parts
+    whose names are ordinary words too ("sever", "krasna") count only right
+    after the city or after "mestska-cast"."""
+    from engine.regional_prices import KE_PART_NAMES
+    bordered = f"-{slug}-"
+    if "-kosice-" not in bordered:
+        return ""
+    for part in sorted(KE_PART_NAMES, key=len, reverse=True):
+        name = part.replace(" ", "-")
+        if part in ("sever", "zapad", "juh", "stare mesto", "krasna", "kvp"):
+            leads = ["-mestska-cast-"] + (["-kosice-"] if part != "krasna" else [])
+            if any(f"{lead}{name}-" in bordered for lead in leads):
+                return KE_PART_NAMES[part]
+        elif f"-{name}-" in bordered:
+            return KE_PART_NAMES[part]
+    return ""
 
 
 def _parse_slug(url: str) -> dict:
@@ -366,8 +410,12 @@ def _parse_slug(url: str) -> dict:
     # A matched name is cut out of the slug, so a name inside it can't match
     # again: "kysucke-nove-mesto" is one town, not that town plus Bratislava's
     # "nove-mesto".
-    bordered = "-" + slug + "-"
+    # "mestska-cast" says that a city part follows, and names none itself.
+    bordered = ("-" + slug + "-").replace("-mestska-cast-", "-")
     found_parts: list[str] = []
+    kosice_part = _kosice_part_in_slug(slug)
+    if kosice_part:
+        found_parts, bordered = [kosice_part, "Košice"], ""
     for city_slug in _SLUG_CITIES:
         token = "-" + city_slug + "-"
         if token in bordered:
@@ -744,6 +792,23 @@ def _safe_content(page) -> str:
     return ""
 
 
+def _detail_links(page) -> list[dict]:
+    """The /detail/ links on a search page, asked again once when the page was
+    navigating (see _safe_content)."""
+    for last in (False, True):
+        try:
+            return page.eval_on_selector_all(
+                "a[href*='/detail/']",
+                "els => els.map(e => ({href: e.href, text: e.innerText.trim().slice(0,200)}))"
+            )
+        except Exception as e:
+            if last:
+                log.warning(f"    ⚠️  links not read: {type(e).__name__}: {str(e)[:120]}")
+            else:
+                page.wait_for_timeout(800)
+    return []
+
+
 def _safe_text(page) -> str:
     """Get fully rendered visible text from the page (more reliable than HTML)."""
     try:
@@ -756,13 +821,22 @@ def _scrape_detail_page(page, url: str) -> dict:
     """Open one /detail/ page in the same browser session and pull structured fields.
 
     Returns {"gone": True} and nothing else when the page shows the
-    similar-listings grid in place of the listing (_is_similar_listings_page).
+    similar-listings grid in place of the listing (_is_similar_listings_page)
+    or answers 404 / 410, and {} when it was not read: an error or block page
+    (403, 429, 5xx) has a title and town names of its own, none of them the
+    listing's.
     """
     data: dict = {}
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
         page.wait_for_timeout(900)
     except Exception:
+        return data
+    status = getattr(response, "status", None)
+    if status in (404, 410):
+        return {"gone": True}
+    if isinstance(status, int) and status >= 400:
+        log.info(f"      HTTP {status} — page not read: {url}")
         return data
 
     html = _safe_content(page)
@@ -827,68 +901,20 @@ def _scrape_detail_page(page, url: str) -> dict:
             and data.get("address")):
         text = _safe_text(page)
 
-    # Address — JSON-LD often omits it on PREMIUM listings. Scan the rendered
-    # text for known cities/suburbs (suburbs win over their parent city).
-    if not data.get("address") and text:
-        addr = _extract_location_from_text(text)
+    # Address — JSON-LD often omits it on PREMIUM listings. The listing's own
+    # words first (title, slug, description), then the rendered page.
+    if not data.get("address"):
+        addr = _location_on_page(data.get("title", ""), data.get("description", ""),
+                                 text, slug_url)
         if addr:
             data["address"] = addr
 
-    # Size — try labelled patterns first, then fall back to the first
-    # plausible "N m²" in the rendered text. Window widened to 120 chars
-    # because rendered DOM splits label from value across multiple newlines.
+    # Size — the labelled figure, then the first plausible "N m²" on the page
+    # that is not a terrace's or plot's, then the title's (Bazos-style
+    # headlines).
     if not data.get("size"):
-        target = text or html
-        size_value = 0.0
-
-        # Slovak real-estate labels for apartment area, in priority order
-        label_patterns = [
-            r"úžitkov[áa]\s+plocha",
-            r"podlahov[áa]\s+plocha",
-            r"celkov[áa]\s+plocha",
-            r"obytn[áa]\s+plocha",
-            r"plocha\s+bytu",
-            r"plocha\s+úžitkov[áa]",
-            r"výmera",
-            r"rozloha",
-            r"\bplocha\b",
-        ]
-        for lbl in label_patterns:
-            m = re.search(
-                lbl + r"[^\d]{0,120}(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|m2|m\b)",
-                target, re.I,
-            )
-            if m:
-                try:
-                    v = float(m.group(1).replace(",", "."))
-                    if 15 < v < 500:
-                        size_value = v
-                        break
-                except ValueError:
-                    pass
-
-        # Fallback — first plausible "N m²" anywhere in rendered text
-        if not size_value:
-            for m in re.finditer(r"(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|m2)\b", target):
-                try:
-                    v = float(m.group(1).replace(",", "."))
-                    if 20 < v < 300:
-                        size_value = v
-                        break
-                except ValueError:
-                    pass
-
-        # Last resort — pull "N m²" out of the title (Bazos-style headlines)
-        if not size_value and data.get("title"):
-            m = re.search(r"(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|m2)", data["title"])
-            if m:
-                try:
-                    v = float(m.group(1).replace(",", "."))
-                    if 15 < v < 500:
-                        size_value = v
-                except ValueError:
-                    pass
-
+        size_value = area_from_page(text or html) or area_from_text(
+            data.get("title") or "", bare_m=False)
         if size_value:
             data["size"] = size_value
 
@@ -899,15 +925,19 @@ def _scrape_detail_page(page, url: str) -> dict:
     # The selector matches container elements too, whose innerText carries the
     # whole carousel with it — _heading_price() is what rejects those, by
     # requiring a heading's entire text to be the price.
+    on_request = False
     if not data.get("price"):
         try:
             headings = page.eval_on_selector_all(_PRICE_HEADING_SELECTOR, _HEADINGS_JS)
         except Exception:
             headings = []
         heading = _heading_price([h[0] for h in headings])
+        # "Cena dohodou": the listing states no price, so any figure on the
+        # page is another's (a neighbour's, the garage's).
+        on_request = any(not h[1] and is_price_on_request(h[0]) for h in headings)
         if heading:
             data["price"] = heading
-        elif _is_similar_listings_page(
+        elif not on_request and _is_similar_listings_page(
             url,
             own_texts=[h[0] for h in headings if not h[1]],
             card_texts=[h[0] for h in headings if h[1]],
@@ -923,7 +953,7 @@ def _scrape_detail_page(page, url: str) -> dict:
     # záloha 1 000 €") and per-m² rates, so of what remains the sale price is
     # the largest; pick_sale_price() first drops candidates implying an absurd
     # €/m² for the region, which is why the size block above runs before this.
-    if not data.get("price"):
+    if not data.get("price") and not on_request:
         fallback = _fallback_price(
             text or html,
             size_m2=data.get("size") or 0.0,
@@ -1044,6 +1074,13 @@ def _build_location_patterns() -> list[tuple[re.Pattern, str, str]]:
         "Kežmarok", "Stropkov", "Sobrance", "Michalovce", "Rožňava",
         "Detva", "Lučenec", "Brezno", "Námestovo", "Tvrdošín", "Dolný Kubín",
         "Bytča", "Čadca", "Revúca", "Krupina", "Hnúšťa", "Stupava", "Šaľa",
+        # A town missing here read as the regional hub a site menu names.
+        "Prievidza", "Handlová", "Sereď", "Šamorín", "Dubnica nad Váhom",
+        "Nová Dubnica", "Myjava", "Ilava", "Banská Štiavnica", "Vrútky",
+        "Gelnica", "Medzilaborce", "Svidník", "Poltár", "Žarnovica",
+        "Turčianske Teplice", "Stará Turá", "Bojnice", "Nováky", "Holíč",
+        "Štúrovo", "Kolárovo", "Hurbanovo", "Vráble", "Krompachy",
+        "Kremnica", "Fiľakovo",
     ]
     pats: list[tuple[re.Pattern, str, str]] = []
     # Suburbs first (sorted by length desc so multi-word names win). Matched
@@ -1109,9 +1146,106 @@ def _extract_location_from_text(text: str) -> str:
     return f"{name}, {parent}"
 
 
+@functools.lru_cache(maxsize=1)
+def _municipality_names() -> frozenset:
+    """Every Slovak municipality's name, lower-cased, diacritics kept."""
+    from engine import regional_prices as rp
+    try:
+        with open(rp._MUNI_PATH, encoding="utf-8") as f:
+            return frozenset(n.lower() for n in json.load(f)["municipalities"])
+    except (OSError, ValueError, KeyError):
+        return frozenset()        # regional_prices logs an unreadable list
+
+
+def _municipality_in_title(title: str) -> str:
+    """A municipality named as a segment of its own in a title ("2-izbový byt,
+    Lužianky"), or "". Its diacritics have to match — Banská Bystrica's part
+    Sásová is not the village of Sasová — and names of up to four letters are
+    left out ("Lúky" is Petržalka's too)."""
+    from engine.regional_prices import municipality_okres
+    for part in re.split(r"[,|;:()]|\s[-–]\s", title or ""):
+        part = part.strip()
+        if len(part) > 4 and part.lower() in _municipality_names() and municipality_okres(part):
+            return part
+    return ""
+
+
+def _location_on_page(title: str, description: str, text: str, slug_url: str = "") -> str:
+    """Where a detail page without a structured address says the flat is: its
+    title, its own slug, its description, and only then the whole page. Every
+    page's menu names a regional hub ("Byty Bratislava"), so a hub that only
+    the page as a whole names is no answer: the district stays blank for the
+    address step."""
+    found = (_extract_location_from_text(title) or _municipality_in_title(title)
+             or _parse_slug(slug_url).get("address", "")
+             or _extract_location_from_text(description))
+    if not found:
+        found = _extract_location_from_text(text)
+        if found in _HUB_CITIES:
+            return ""
+    return found
+
+
 _POSTCODE_RE = re.compile(r"\d{3}\s?\d{2}")
 _KRAJ_RE = re.compile(r"(?<!\w)kraj(?!\w)", re.IGNORECASE)
 _OKRES_PREFIX_RE = re.compile(r"^(?:okres(?!\w)|okr\.)\s*", re.IGNORECASE)
+
+
+def _village_of(address: str) -> str:
+    """The village an address names right before its okres ("Hlavná 5, Ivanka
+    pri Nitre, okres Nitra" → "Ivanka pri Nitre"), when the okres's town has a
+    price median of its own; "" otherwise.
+
+    Cut down to "Nitra", the village was judged against the city's median and
+    rented at the city's rent. By its own name the engine finds its kraj's
+    figures. Bratislavský kraj's villages are judged by their okres town
+    either way, and an okres whose town has no median gives the kraj's."""
+    from engine.regional_prices import (
+        CITY_MEDIAN_PRICE_PER_M2, _fold, _municipality_index,
+    )
+    parts = [re.sub(r"^\d{3}\s?\d{2}\s+", "", _OKRES_PREFIX_RE.sub("", p.strip()))
+             for p in (address or "").split(",")]
+    parts = [p for p in parts
+             if p and not _POSTCODE_RE.fullmatch(p) and not _KRAJ_RE.search(p)]
+    if len(parts) < 2 or parts[-1].lower() not in CITY_MEDIAN_PRICE_PER_M2:
+        return ""
+    idx = _municipality_index()
+    okres, village = _fold(parts[-1]), parts[-2]
+    if (idx["okres_kraj"].get(okres) in (None, "BA") or _fold(village) == okres
+            or okres not in idx["names"].get(_fold(village), ())):
+        return ""
+    return village
+
+
+def _name_villages(source: str) -> int:
+    """Give stored rows of villages their name back: rows whose district was
+    cut down to the okres town (_village_of). A district that is anything
+    else is left alone."""
+    from database import get_conn
+    from database.scores import _drop_cashflow_score
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, address_raw, district FROM listings "
+            "WHERE source=? AND address_raw LIKE '%,%' AND district NOT LIKE '%,%'",
+            (source,)).fetchall()
+        n = 0
+        for row_id, address, district in rows:
+            village = _village_of(address)
+            town = _OKRES_PREFIX_RE.sub("", next(
+                (p.strip() for p in reversed((address or "").split(","))
+                 if p.strip() and not _POSTCODE_RE.fullmatch(p.strip())
+                 and not _KRAJ_RE.search(p)), ""))
+            if village and (district or "").strip().lower() == town.lower():
+                conn.execute("UPDATE listings SET district=? WHERE id=?", (village, row_id))
+                _drop_cashflow_score(conn, row_id)
+                n += 1
+        conn.commit()
+    finally:
+        conn.close()
+    if n:
+        log.info(f"  ↳ {n} {source} rows named by their village, not its okres town")
+    return n
 
 
 def _detail_district(address: str) -> str:
@@ -1129,9 +1263,13 @@ def _detail_district(address: str) -> str:
     nad Žitavou, okres Zlaté Moravce"), the city in an okres name ("Valaliky,
     okres Košice-okolie") — only refines it to a city part of that same town
     ("Petržalka, Bratislava"), or places the same city part ("Košice, Staré
-    Mesto" is Košice's).
+    Mesto" is Košice's). A village in the okres of a town with a median of
+    its own stays that village (_village_of).
     """
     address = address or ""
+    village = _village_of(address)
+    if village:
+        return village
     parts = [_OKRES_PREFIX_RE.sub("", p.strip()) for p in address.split(",")]
     parts = [p for p in parts
              if p and not _POSTCODE_RE.fullmatch(p) and not _KRAJ_RE.search(p)]
@@ -1296,9 +1434,12 @@ def _scrape_page_playwright(page, capture, page_num: int,
     # Extra wait for any deferred XHR
     page.wait_for_timeout(3000)
 
-    html = page.content()
+    # A page still navigating (a WAF redirect, a client-side route change)
+    # refuses content() and the link query: both are asked twice.
+    html = _safe_content(page)
     now = datetime.now(timezone.utc).isoformat()
     results: list[dict] = []
+    off_market: list[str] = []
 
     # ── Strategy 1: API interception gave full structured items ────────────
     search_items = capture.take()
@@ -1307,10 +1448,7 @@ def _scrape_page_playwright(page, capture, page_num: int,
     else:
         # ── Strategy 2: DOM link extraction with /detail/ selector ─────────
         log.info("    No API JSON captured — trying DOM extraction...")
-        links = page.eval_on_selector_all(
-            "a[href*='/detail/']",
-            "els => els.map(e => ({href: e.href, text: e.innerText.trim().slice(0,200)}))"
-        )
+        links = _detail_links(page)
         log.info(f"    /detail/ links in DOM: {len(links)}")
 
         # ── Strategy 3: RSC chunk parsing from HTML source ─────────────────
@@ -1328,6 +1466,8 @@ def _scrape_page_playwright(page, capture, page_num: int,
                 continue
             seen_urls.add(canon)
             if is_excluded_listing(l.get("text", ""), href):
+                if is_off_market(l.get("text", ""), href):
+                    off_market.append(canon)
                 continue
             results.append(_minimal_listing(href, l.get("text", ""), now))
         for item in rsc_items:
@@ -1349,7 +1489,9 @@ def _scrape_page_playwright(page, capture, page_num: int,
 
     # ── Enrichment: open each listing's detail page in same browser ────────
     enriched_ids: list[str] = []
-    gone_urls: list[str] = []
+    # A card now titled "REZERVOVANÉ …" is off the market: a row stored from
+    # it goes back for deactivation like a gone listing.
+    gone_urls: list[str] = off_market
     to_enrich = [r for r in results if not r.get("price_eur")]
     if to_enrich:
         log.info(f"    Enriching {len(to_enrich)} listings (detail pages)...")
@@ -1399,8 +1541,20 @@ def check_reachable() -> tuple[int, str]:
         return 0, str(e)
 
 
-def _deactivate_non_apartments() -> int:
-    """Mark nehnutelnosti listings as inactive when the title or URL reveals a
+def deactivate_excluded(conn, rows) -> int:
+    """Deactivate the (id, title, url) rows is_excluded_listing drops; how
+    many. The caller commits."""
+    off = [(rid,) for rid, title, url in rows if is_non_apartment(title, url)]
+    gone = [(rid,) for rid, title, url in rows
+            if is_off_market(title, url) and not is_non_apartment(title, url)]
+    conn.executemany(
+        "UPDATE listings SET is_active=0, price_eur=0, classification='WHITE' WHERE id=?", off)
+    conn.executemany("UPDATE listings SET is_active=0 WHERE id=?", gone)
+    return len(off) + len(gone)
+
+
+def _deactivate_non_apartments(source: str = "nehnutelnosti") -> int:
+    """Mark a source's listings as inactive when the title or URL reveals a
     non-apartment (rental, house, land, non-residential/commercial space, etc.).
 
     The site's own "byty" (apartments) search category doesn't fully exclude
@@ -1409,7 +1563,8 @@ def _deactivate_non_apartments() -> int:
     list. This is the retroactive cleanup for rows already scraped before
     exclusion filtering ran at harvest time (see is_excluded_listing above).
     Also zeroes the price and sets classification='WHITE' so they drop out of
-    the GREEN/YELLOW lists.
+    the GREEN/YELLOW lists. A flat now titled "REZERVOVANÉ" or "PREDANÉ" is
+    deactivated too, but it is a flat and its price was real: both stay.
 
     The match runs in Python through is_excluded_listing rather than as SQL
     LIKE clauses built from EXCLUDE_KEYWORDS: the keywords are mostly ASCII
@@ -1420,21 +1575,15 @@ def _deactivate_non_apartments() -> int:
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT id, title, url FROM listings "
-            "WHERE source='nehnutelnosti' AND is_active=1"
+            "SELECT id, title, url FROM listings WHERE source=? AND is_active=1", (source,)
         ).fetchall()
-        ids = [(rid,) for rid, title, url in rows if is_excluded_listing(title, url)]
-        conn.executemany(
-            "UPDATE listings SET is_active=0, price_eur=0, classification='WHITE' "
-            "WHERE id=?",
-            ids,
-        )
-        n = len(ids)
+        n = deactivate_excluded(conn, rows)
         conn.commit()
     finally:
         conn.close()
     if n:
-        log.info(f"  ↳ deactivated {n} non-apartment nehnutelnosti listings (title/url match)")
+        log.info(f"  ↳ deactivated {n} {source} listings that are no flat for sale "
+                 f"(title/url match)")
     return n
 
 
@@ -1514,6 +1663,7 @@ def _backfill_blank_districts() -> int:
     A row filled here loses its cashflow score, which was worked out on the
     blank-district default rent (see database.fill_blank_district).
     """
+    _name_villages("nehnutelnosti")
     from database import get_conn, fill_blank_district
     conn = get_conn()
     try:
@@ -1577,14 +1727,23 @@ def run(max_pages: int = 10) -> int:
     seen_urls: set[str] = set()
     touched = 0
     gone = deactivated = 0
+    failed: list[str] = []
 
     with sync_playwright() as pw:
         browser, page, capture = _open_browser(pw)
         try:
             for p in range(1, max_pages + 1):
-                listings, enriched_ids, touch_urls, gone_urls = _scrape_page_playwright(
-                    page, capture, p, seen_urls, fresh_urls
-                )
+                # One page that fails (a redirect, a lost connection) must not
+                # take the remaining pages and the cleanup with it.
+                try:
+                    listings, enriched_ids, touch_urls, gone_urls = _scrape_page_playwright(
+                        page, capture, p, seen_urls, fresh_urls
+                    )
+                except Exception as e:
+                    failed.append(f"{type(e).__name__}: {str(e)[:200]}")
+                    log.warning(f"  Page {p}: not read ({failed[-1]})")
+                    time.sleep(SCRAPE_DELAY_SEC)
+                    continue
                 for l in listings:
                     # Detail-page enrichment (_apply_detail, above) can reveal a
                     # real title for the first time — e.g. a card that showed no
@@ -1592,6 +1751,8 @@ def run(max_pages: int = 10) -> int:
                     # "Nebytový priestor" — so exclusion is checked again here,
                     # after enrichment, not just at harvest time.
                     if is_excluded_listing(l.get("title", ""), l.get("url", "")):
+                        if is_off_market(l.get("title", ""), l.get("url", "")):
+                            gone_urls = gone_urls + [l["url"]]
                         continue
                     try:
                         upsert_listing(l)
@@ -1611,7 +1772,12 @@ def run(max_pages: int = 10) -> int:
     # A run where every listing was already fresh upserts nothing — that's the
     # skip working, not a broken scraper. Only a run that saw nothing at all
     # means the extraction strategies have stopped matching the site.
+    if failed:
+        log.warning(f"  {len(failed)} of {max_pages} search pages could not be read")
     if total == 0 and touched == 0 and gone == 0:
+        if failed:
+            raise RuntimeError(f"Nehnutelnosti: no listings, and {len(failed)} of {max_pages} "
+                               f"search pages could not be read — {failed[-1]}")
         raise RuntimeError(
             "Nehnutelnosti: 0 listings after Playwright scrape.\n"
             "Run dev/debug_playwright.py (a visible browser) to inspect the live page."

@@ -10,7 +10,7 @@ to Playwright if HTTP returns nothing or hits a WAF.
 """
 
 import logging
-import hashlib, time, re, json
+import hashlib, time, re, json, unicodedata
 from urllib.parse import urljoin, urlparse
 from datetime import datetime, timezone
 
@@ -24,8 +24,14 @@ from database import (
     touch_listings,
 )
 from scraper._http import get, make_session
-from scraper.nehnutelnosti import _detail_district, _extract_location_from_text
-from scraper.textparse import rooms_from_title, is_excluded_listing
+from scraper.nehnutelnosti import (
+    _MULTI_PRICE_PAGE_THRESHOLD, _detail_district, _extract_location_from_text,
+    _location_on_page, _name_villages, deactivate_excluded,
+)
+from scraper.textparse import (
+    PRICE_ON_REQUEST, area_from_page, is_excluded_listing, is_other_price,
+    rooms_from_title, strip_diacritics,
+)
 from engine.regional_prices import pick_sale_price as _pick_sale_price
 from scraper.geo import pin_from_ld, pin_from_meta
 
@@ -77,50 +83,67 @@ def _price_from_text(t: str, size_m2: float = 0.0, district: str = "") -> float:
     attached one agency's €1,250,000 property to seven of its unrelated flats.
     So when the listing's size is known, candidates implying an absurd €/m²
     for the region are dropped first; the largest of what survives is the
-    sale price. With no size there is nothing to check against, and the old
-    behaviour stands.
+    sale price. With no size there is nothing to check against. Three or more
+    distinct prices are several properties', and none of them is ours to pick
+    (as in nehnutelnosti._fallback_price).
     """
     if not t:
         return 0.0
     candidates: list[float] = []
-    for m in re.finditer(r"(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*€", t):
+    # Never starting at the 2 of "m2": "70 m2 139 000 €" is not 2 139 000 €.
+    for m in re.finditer(r"(?<!\d)(?<!m)(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{4,8})\s*€", t):
         try:
             v = float(re.sub(r"[\s\xa0  ]", "", m.group(1)))
-            if _is_plausible_price(v):
+            if _is_plausible_price(v) and not is_other_price(t, m.start(), v):
                 candidates.append(v)
         except ValueError:
             pass
+    if len(set(candidates)) >= _MULTI_PRICE_PAGE_THRESHOLD:
+        return 0.0
     return _pick_sale_price(candidates, size_m2, district)
 
 
+# The page's own "Cena" label and what follows it, on folded text: a price, or
+# the words that stand in for one.
+_PRICE_LABEL_RE = re.compile(
+    r"(?<![^\W\d_])cena(?:\s+(?:nehnutelnosti|bytu|predaja|spolu|celkom|je|s\s+dph))*\s*:?\s*"
+    r"(?:(?P<price>\d{1,3}(?:[\s\xa0]\d{3})+|\d{4,8})\s*€|(?P<request>" + PRICE_ON_REQUEST + r"))")
+# Where other listings start.
+_OTHER_LISTINGS_RE = re.compile(
+    r"(?:podobne|dalsie|odporucane|suvisiace|ine)\s+(?:ponuky|nehnutelnosti|inzeraty|byty)"
+    r"|mohlo by vas zaujimat")
+# A menu may name that section too; it stands at the top of the page.
+_MENU_CHARS = 1500
+
+
+def _own_price(text: str, size_m2: float = 0.0, district: str = "") -> float:
+    """The listing's own asking price on its page, or 0.0 when it states none.
+
+    What the page's "Cena" label says decides; without one, what
+    _price_from_text finds. Both read only up to where the similar offers
+    start: a dearer flat there used to give the listing its price, and a
+    "Cena dohodou" one got a neighbour's."""
+    text = unicodedata.normalize("NFC", text or "")
+    folded = strip_diacritics(text.lower())
+    end, menu = len(folded), 0
+    for m in _OTHER_LISTINGS_RE.finditer(folded):
+        if _PRICE_LABEL_RE.search(folded, 0, m.start()) or "€" in folded[:m.start()]:
+            end = m.start()
+            break
+        if m.start() >= _MENU_CHARS:
+            return 0.0                   # only other listings' prices follow
+        menu = m.end()
+    for m in _PRICE_LABEL_RE.finditer(folded, menu, end):
+        if m.group("request"):
+            return 0.0
+        v = float(re.sub(r"[\s\xa0]", "", m.group("price")))
+        if _is_plausible_price(v) and not is_other_price(folded, m.start(), v):
+            return v
+    return _price_from_text(text[:end], size_m2=size_m2, district=district)
+
+
 def _size_from_text(t: str) -> float:
-    if not t:
-        return 0.0
-    target = t
-    LABELS = [
-        r"úžitkov[áa]\s+plocha", r"podlahov[áa]\s+plocha",
-        r"celkov[áa]\s+plocha",  r"obytn[áa]\s+plocha",
-        r"plocha\s+bytu",        r"výmera",
-        r"rozloha",              r"\bplocha\b",
-    ]
-    for lbl in LABELS:
-        m = re.search(lbl + r"[^\d]{0,120}(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|m2|m\b)",
-                      target, re.I)
-        if m:
-            try:
-                v = float(m.group(1).replace(",", "."))
-                if 15 < v < 500:
-                    return v
-            except ValueError:
-                pass
-    for m in re.finditer(r"(\d{2,4}(?:[.,]\d+)?)\s*(?:m²|m2)\b", target):
-        try:
-            v = float(m.group(1).replace(",", "."))
-            if 20 < v < 300:
-                return v
-        except ValueError:
-            pass
-    return 0.0
+    return area_from_page(t)
 
 
 def _energy_from_text(t: str) -> str:
@@ -201,7 +224,9 @@ def _build_listing_from_detail(url: str, html: str, now: str) -> dict | None:
             if isinstance(offers, list) and offers:
                 offers = offers[0]
             if isinstance(offers, dict):
-                p = offers.get("price") or offers.get("lowPrice")
+                # Never lowPrice: a project's cheapest unit ("od €119,000"),
+                # not this flat's price (as in nehnutelnosti._merge_ld).
+                p = offers.get("price")
                 if p and not ld_data.get("price"):
                     try:
                         v = float(p)
@@ -231,15 +256,25 @@ def _build_listing_from_detail(url: str, html: str, now: str) -> dict | None:
     # needs a €/m² to judge a candidate against its region.
     size = ld_data.get("size") or _size_from_text(body_text)
     address = ld_data.get("address", "")
+
+    # Description for modules/description_enrichment — JSON-LD first, then the
+    # meta description as a (truncated) fallback.
+    description = ld_data.get("description", "")
+    if not description:
+        og_desc = soup.find("meta", attrs={"property": "og:description"}) \
+            or soup.find("meta", attrs={"name": "description"})
+        if og_desc and og_desc.get("content"):
+            description = og_desc["content"]
+
     # Fallback when JSON-LD has no address (common on topreality detail pages):
-    # scan rendered body for any known Slovak city/suburb name.
+    # the listing's own title and description, then the rendered page.
     if not address:
-        address = _extract_location_from_text(body_text)
+        address = _location_on_page(title, description, body_text)
 
     # "Petržalka, Bratislava" stays whole, and a JSON-LD address that ends in
     # its region gives the town (see nehnutelnosti._detail_district).
     district = _detail_district(address)
-    price = ld_data.get("price") or _price_from_text(
+    price = ld_data.get("price") or _own_price(
         body_text, size_m2=size, district=district or address
     )
 
@@ -250,15 +285,6 @@ def _build_listing_from_detail(url: str, html: str, now: str) -> dict | None:
         img = og_img["content"]
 
     energy = _energy_from_text(body_text)
-
-    # Description for modules/description_enrichment — JSON-LD first, then the
-    # meta description as a (truncated) fallback.
-    description = ld_data.get("description", "")
-    if not description:
-        og_desc = soup.find("meta", attrs={"property": "og:description"}) \
-            or soup.find("meta", attrs={"name": "description"})
-        if og_desc and og_desc.get("content"):
-            description = og_desc["content"]
 
     if not (price or size):
         # Listing has no usable data — likely an archived page or category link
@@ -300,7 +326,13 @@ def _fetch_failure(statuses: list[int]) -> str:
     Only a page that loaded, or a 404 on every URL, says the site changed. A
     connection that never answered, or a 403/429/5xx, says nothing about the
     URL scheme — blaming it sends you editing SEARCH_URL_CANDIDATES for what
-    is really a network, proxy or blocking problem."""
+    is really a network, proxy or blocking problem.
+
+    The first status is the current search URL's. When it got no answer or was
+    refused, that is the reason: the outdated candidates after it load a
+    generic page whatever is wrong."""
+    if statuses and statuses[0] not in (200, 404, 410):
+        statuses = statuses[:1]
     if any(s == 200 for s in statuses):
         return ("Topreality: the search pages loaded but held no listings. The site "
                 "likely changed its URL scheme or page markup — update "
@@ -323,9 +355,16 @@ def _detect_search_url(sess) -> str:
     """Probe candidates until we find one returning detail-page links.
     Raises RuntimeError saying what went wrong when none does."""
     statuses: list[int] = []
-    for fmt in SEARCH_URL_CANDIDATES:
+    for i, fmt in enumerate(SEARCH_URL_CANDIDATES):
         url = fmt.format(page=1)
         status, html = _fetch(url, sess)
+        if i == 0 and status not in (200, 404, 410):
+            # The URL known to work: one dropped connection or 503 must not
+            # cost the portal its run.
+            time.sleep(SCRAPE_DELAY_SEC)
+            again, html = _fetch(url, sess)
+            # Two different failures: the first is the one to report.
+            status = again if again == 200 else status
         statuses.append(status)
         if status == 200 and len(html) > 5000:
             links = _extract_listing_links(html)
@@ -376,6 +415,7 @@ def _backfill_blank_districts() -> int:
     scanning the title / address_raw for a known city or suburb name. The
     location helper requires Slovak diacritics, so the URL slug (ASCII) won't
     match — title and og:title address_raw normally retain the diacritics."""
+    _name_villages("topreality")
     from database import get_conn, fill_blank_district
     conn = get_conn()
     try:
@@ -419,13 +459,7 @@ def _deactivate_non_apartments() -> int:
             "SELECT id, title, url FROM listings "
             "WHERE source='topreality' AND is_active=1"
         ).fetchall()
-        ids = [(rid,) for rid, title, url in rows if is_excluded_listing(title, url)]
-        conn.executemany(
-            "UPDATE listings SET is_active=0, price_eur=0, classification='WHITE' "
-            "WHERE id=?",
-            ids,
-        )
-        n = len(ids)
+        n = deactivate_excluded(conn, rows)
         conn.commit()
     finally:
         conn.close()
@@ -484,6 +518,7 @@ def run(max_pages: int = 5) -> int:
     total = 0
     touched = 0
     page_statuses: list[int] = []
+    detail_statuses: list[int] = []
     for p in range(1, max_pages + 1):
         url = fmt.format(page=p)
         status, html = _fetch(url, sess)
@@ -508,6 +543,7 @@ def run(max_pages: int = 5) -> int:
         enriched_ids: list[str] = []
         for detail_url in fetch_links:
             d_status, d_html = _fetch(detail_url, sess)
+            detail_statuses.append(d_status)
             if d_status != 200:
                 continue
             listing = _build_listing_from_detail(detail_url, d_html, now)
@@ -529,6 +565,14 @@ def run(max_pages: int = 5) -> int:
         if page_statuses and 200 not in page_statuses:
             # No page was ever read, so the link patterns were never tested.
             raise RuntimeError(_fetch_failure(page_statuses))
+        if detail_statuses and 200 not in detail_statuses:
+            # The links were found, so the patterns work.
+            codes = ", ".join("no response" if s == 0 else f"HTTP {s}"
+                              for s in sorted(set(detail_statuses)))
+            raise RuntimeError(
+                f"Topreality: found {len(detail_statuses)} listings, but none of their "
+                f"pages could be read ({codes}). The site may be blocking requests or "
+                "be down; retry later — the scraper itself is probably fine.")
         raise RuntimeError(
             "Topreality: 0 listings parsed. Check DETAIL_HREF_PATTERNS in "
             "scraper/topreality.py — the link patterns may need updating."

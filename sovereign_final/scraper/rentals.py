@@ -35,10 +35,10 @@ from config import SCRAPE_DELAY_SEC, RENT_MIN_EUR, RENT_MAX_EUR
 from database import upsert_rental, init_db
 from scraper.textparse import bazos_title_link
 from scraper._http import get, make_session
-from scraper.nehnutelnosti import _extract_location_from_text
+from scraper.nehnutelnosti import _extract_location_from_text, _village_of
 from scraper.textparse import (
-    rooms_from_title, area_from_text, EXCLUDE_KEYWORDS, keyword_pattern,
-    matches_keywords, strip_diacritics,
+    rooms_from_title, area_from_text, EXCLUDE_KEYWORDS, RENTAL_KEYWORDS,
+    keyword_pattern, matches_keywords, strip_diacritics,
 )
 
 log = logging.getLogger(__name__)
@@ -54,10 +54,14 @@ TOPREALITY_SEARCH_CANDIDATES = [
 ]
 _TOPREALITY_DETAIL_RE = re.compile(r"-r\d{6,8}\.html(?:$|[?#])")
 
-# The sale exclusion list, minus the word for "rental" itself.
-_RENTAL_EXCLUDE_RE = keyword_pattern(k for k in EXCLUDE_KEYWORDS if k != "prenajom")
+# The sale exclusion list, minus the words for "rental" itself.
+_RENTAL_EXCLUDE_RE = keyword_pattern(k for k in EXCLUDE_KEYWORDS if k not in RENTAL_KEYWORDS)
 
-_AMOUNT_RE = re.compile(r"(\d{1,3}(?:[\s\xa0  ]\d{3})+|\d{2,5})(?:[.,]\d{1,2})?\s*(?:€|eur\b)", re.I)
+# "650 €", "1 200 €", "1.200 €", "650,-€", "1.200,- €". A match never starts
+# inside a number ("1.200 €" once read as 200 €) nor at the 2 of "m2".
+_AMOUNT_RE = re.compile(
+    r"(?<!\d)(?<!\d[.,])(?<!m)(\d{1,3}(?:[\s\xa0\u2009\u202f.]\d{3})+(?!\d)|\d{2,5})"
+    r"(?:[.,]\d{1,2}|[.,]?\s?[-–])?\s*(?:€|eur\b)", re.I)
 _MONTHLY_AFTER_RE = re.compile(r"^\s*(?:/\s*mes|mesacne|za\s+mesiac|/\s*mesiac|mes\.)", re.I)
 # An amount right after one of these words is not the rent.
 # One short word may sit in between ("energie cca 150 €", "kaucia vo výške …").
@@ -80,7 +84,7 @@ def rent_from_text(text: str) -> float:
     monthly, plain = [], []
     for m in _AMOUNT_RE.finditer(folded):
         try:
-            v = float(re.sub(r"[\s\xa0  ]", "", m.group(1)))
+            v = float(re.sub(r"[\s\xa0\u2009\u202f.]", "", m.group(1)))
         except ValueError:
             continue
         if not (RENT_MIN_EUR <= v <= RENT_MAX_EUR):
@@ -152,7 +156,11 @@ def build_rental(source: str, url: str, title: str, text: str, location: str = "
     # town — but another town they mention ("pre ľudí pracujúcich v
     # Bratislave", an agent called Martin) does not replace it.
     own = _extract_location_from_text(location)
-    if not own and _names_a_place(location):
+    village = _village_of(location)
+    if village:
+        # "…, Ivanka pri Nitre, okres Nitra" is no comp for the city's rent.
+        district = village
+    elif not own and _names_a_place(location):
         # The portal names a place the matcher does not know (a village, a
         # street, "Slovensko"): only the title may name the town ("…, Nitra").
         # A town the text mentions ("pre ľudí pracujúcich v Bratislave", "10
