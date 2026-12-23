@@ -143,6 +143,19 @@ def get(username: str) -> dict | None:
     return dict(row) if row else None
 
 
+def password_stamp(username: str) -> str:
+    """A value that changes with the account's password ("" without one): a
+    session begun under the old password ends when it differs."""
+    conn = _db.get_conn()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT pw_hash FROM accounts WHERE username = ?",
+                           (normalize(username),)).fetchone()
+    finally:
+        conn.close()
+    return hashlib.sha256(row[0].encode()).hexdigest() if row else ""
+
+
 def list_accounts() -> list[dict]:
     conn = _db.get_conn()
     try:
