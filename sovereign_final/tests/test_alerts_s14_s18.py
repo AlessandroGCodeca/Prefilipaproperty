@@ -40,8 +40,11 @@ def test_a_market_whose_runs_stopped_doesnt_look_sold(db):
                                    last_seen_at=_now(10), market="cz"))
     out = backtest.outcomes(["cz1", "cz2", "sk1"])
     assert not out["cz1"]["gone"] and not out["cz2"]["gone"] and not out["sk1"]["gone"]
-    # In its own market, a flat unseen for days before the newest sighting is gone.
+    # In its own market, a flat unseen for days before the newest sighting may
+    # still be for sale: left out until the dashboard retires it.
     _fresh(db, "cz3", market="cz")
+    assert backtest.outcomes(["cz1"]) == {}
+    _retire(db, "cz1")
     assert backtest.outcomes(["cz1"])["cz1"]["gone"]
 
 

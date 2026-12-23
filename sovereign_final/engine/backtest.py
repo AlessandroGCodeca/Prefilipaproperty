@@ -110,8 +110,10 @@ def cohort(start: date, end: date, market: str | None = None) -> tuple[dict[str,
 
 
 def outcomes(ids, today: datetime | None = None) -> dict[str, dict]:
-    """{id: {gone, days_listed, cuts, cut_pct}} — gone: inactive, or unseen
-    for GONE_AFTER_DAYS before the newest sighting of its market."""
+    """{id: {gone, days_listed, cuts, cut_pct}} — gone: retired by the
+    dashboard (is_active 0: its page said it was gone, or 21 days unseen).
+    A flat merely unseen for a few days is left out, as in days_on_market():
+    it may be on a portal that didn't answer, or past the result pages read."""
     ids = list(ids)
     if not ids:
         return {}
@@ -137,7 +139,9 @@ def outcomes(ids, today: datetime | None = None) -> dict[str, dict]:
         first, last = _parse(r[1]), _parse(r[2])
         if not first or not last:
             continue
-        gone = is_gone(r[3], last, newest_by.get(r[4]) or fallback)
+        gone = not r[3]
+        if not gone and is_gone(r[3], last, newest_by.get(r[4]) or fallback):
+            continue
         prices = hist.get(r[0], [])
         cuts = sum(1 for a, b in zip(prices, prices[1:]) if b < a)
         out[r[0]] = {"gone": gone, "days_listed": max((last - first).days, 0), "cuts": cuts,
@@ -204,7 +208,8 @@ def sold_prices() -> list[dict]:
 
 def asking_vs(market: str = "sk", days: int = 90) -> list[dict]:
     """Per district key: the asking €/m² of listed flats, the last asking
-    €/m² of flats that left in the last `days`, and the €/m² of sold prices
+    €/m² of flats the dashboard retired as gone in the last `days` (one merely
+    unseen for a few days is in neither, as in outcomes()), and the €/m² of sold prices
     you entered — each a median, with the gap to the asking median."""
     from engine.financial import match_rent_key
     conn = _db.get_conn()
@@ -225,8 +230,10 @@ def asking_vs(market: str = "sk", days: int = 90) -> list[dict]:
             continue
         key = match_rent_key(r[0] or "", market=market)
         last = _parse(r[3])
-        gone = is_gone(r[4], last, newest)
-        bucket = "left" if gone and last and last >= cutoff else "listed" if not gone else None
+        if not r[4]:
+            bucket = "left" if last and last >= cutoff else None
+        else:
+            bucket = None if is_gone(r[4], last, newest) else "listed"
         if bucket:
             groups.setdefault(key, {}).setdefault(bucket, []).append(r[1] / r[2])
     for r in sold:
