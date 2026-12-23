@@ -46,8 +46,10 @@ def _profile():
 
 
 def _flood_layers_usable(url: str, layers: str) -> tuple[bool, str]:
-    """Once per process: the flood layer ids name area (or group) layers —
-    a line layer or a missing id would answer "outside" everywhere."""
+    """Once per process (again each time until the service has answered): the
+    flood layer ids name area (or group) layers — a line layer or a missing id
+    would answer "outside" everywhere."""
+    from modules.risk_data import FloodServiceError, layer_page
     key = f"{url}|{layers}"
     if key in _layers_checked:
         return _layers_checked[key]
@@ -57,11 +59,14 @@ def _flood_layers_usable(url: str, layers: str) -> tuple[bool, str]:
         try:
             r = requests.get(f"{base}/{layer_id}", params={"f": "json"}, timeout=20,
                              headers={"User-Agent": USER_AGENT})
-            meta = r.json() if r.status_code == 200 else {}
+            meta = layer_page(r)
+        except FloodServiceError as e:
+            return False, str(e)
         except Exception as e:
             return False, f"flood service unreachable ({type(e).__name__})"
-        if not isinstance(meta, dict) or not meta.get("name") or "error" in meta:
-            verdict = (False, f"flood layer {layer_id} not found — check CZ_FLOOD_LAYER_IDS")
+        if not meta.get("name") or "error" in meta:
+            verdict = (False, f"flood layer {layer_id} isn't on the map service — "
+                              f"check CZ_FLOOD_LAYER_IDS")
             break
         geom = meta.get("geometryType") or ""
         if geom and geom != "esriGeometryPolygon":

@@ -11,10 +11,10 @@ from database.prices import (
     _ensure_price_history, _has_price_history, _record_price, forget_price,
 )
 from database.schema import (
-    _ensure_dev_project_column, _ensure_enrichment_columns, _ensure_market_columns,
-    _market_sql,
+    _ensure_dev_project_column, _ensure_enrichment_columns, _ensure_location_columns,
+    _ensure_market_columns, _has_table, _market_sql,
 )
-from database.scores import _drop_cashflow_score, _drop_location_score
+from database.scores import _address_moved, _drop_cashflow_score, _drop_location_score
 
 
 # Detect dev-project listings (multi-unit projects, not individual buyable
@@ -582,7 +582,9 @@ _PIN_MOVE_DEG = 0.0002
 
 # The row upsert_listing finds for a listing it is about to write. _pin_moved
 # reads lat/lng/coords_source at 2–4; the price history reads 5–6.
-_EXISTING_COLS = "id, district, lat, lng, coords_source, price_eur, scraped_at, size_m2, rooms"
+# address_raw is 9, description 10.
+_EXISTING_COLS = ("id, district, lat, lng, coords_source, price_eur, scraped_at, size_m2, rooms, "
+                  "address_raw, description")
 
 
 def _pin_moved(existing, lat, lng) -> bool:
@@ -592,6 +594,14 @@ def _pin_moved(existing, lat, lng) -> bool:
         return True
     return (abs(old_lat - lat) > _PIN_MOVE_DEG
             or abs(old_lng - lng) > _PIN_MOVE_DEG)
+
+
+def _fuller_text(old: str | None, new: str | None) -> bool:
+    """Whether a description is the whole ad where only its short card text
+    was stored: half as long again, within the 4,000 characters Claude is sent
+    (llm_enrichment.description_request). A small edit isn't worth a new read."""
+    old, new = (old or "").strip()[:4000], (new or "").strip()[:4000]
+    return bool(old) and len(new) >= 1.5 * len(old)
 
 
 _SCHEMA_CHECKED: set = set()
@@ -628,6 +638,8 @@ def upsert_listing(data: dict):
             _ensure_enrichment_columns(conn)
             _ensure_market_columns(conn)
             _ensure_price_history(conn)
+            if _has_table(conn, "location_scores"):
+                _ensure_location_columns(conn)      # _address_moved reads geo_precision
             _SCHEMA_CHECKED.add(schema_key)
         # If a row already exists with this URL (e.g. a prior slug-URL variant
         # that _dedupe_canonical_urls rewrote to the canonical form), reuse its
@@ -701,6 +713,17 @@ def upsert_listing(data: dict):
             # A pin needs no geocode: back to the front of Location IQ's queue.
             conn.execute("UPDATE listings SET location_tried_at=NULL WHERE id=?",
                          (data["id"],))
+        # A street address in place of a vague one ("Petržalka, Bratislava"
+        # from the list page): Location IQ locates the flat again. A portal's
+        # pin outranks any address.
+        elif (existing and not has_pin and existing[4] != "listing"
+                and _address_moved(conn, data["id"], existing[9], data.get("address_raw"))):
+            conn.execute("UPDATE listings SET location_tried_at=NULL WHERE id=?",
+                         (data["id"],))
+        # The full ad after its card text: parking, balcony and condition are
+        # read again (modules/description_enrichment).
+        if existing and _fuller_text(existing[10], data.get("description")):
+            conn.execute("UPDATE listings SET desc_parsed=0 WHERE id=?", (data["id"],))
         # A district arriving for a row that had none: its score is stale.
         if (existing and not (existing[1] or "").strip()
                 and (data.get("district") or "").strip()):

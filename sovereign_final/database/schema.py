@@ -541,6 +541,12 @@ _LOCATION_NEW_COLUMNS = {
     # When the risk answers were last asked for, answered or not: a point
     # OpenStreetMap didn't answer is asked again later, after the others.
     "risk_tried_at":       "TEXT",
+    # When transit and shops were last really answered. NULL on a row holding
+    # 9999 m or no shops: that may be an outage written down as a fact.
+    "facts_checked_at":    "TEXT",
+    # When the geocode was made or confirmed under the current precision rules
+    # (get_geocodes_to_recheck looks once at the rows without it).
+    "geo_checked_at":      "TEXT",
 }
 
 
