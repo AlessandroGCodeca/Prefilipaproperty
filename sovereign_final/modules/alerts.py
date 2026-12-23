@@ -138,6 +138,36 @@ def _deal_key(l: dict) -> str:
     return f"group:{l['dup_group']}" if l.get("dup_group") else l["id"]
 
 
+def _told_keys(l: dict) -> list[str]:
+    """Every key a deal may have been recorded under: the id of each portal
+    copy, and "group:<id>" for each (the key while that copy was the shown
+    one). The group and its primary change as copies come and go; the flat
+    was told about whichever of them it was announced by."""
+    ids = list(dict.fromkeys([l["id"], *l.get("_members", ()),
+                              *([l["dup_group"]] if l.get("dup_group") else [])]))
+    return ids + [f"group:{i}" for i in ids]
+
+
+def is_told(l: dict, told) -> bool:
+    """Whether a deal is in `told`, the keys sent_alerts holds of a kind."""
+    return any(k in told for k in _told_keys(l))
+
+
+def _note_copies(deals: list[dict]) -> None:
+    """Record a new portal copy of a flat you were told about as told too, so
+    it isn't news once the copy you heard of is gone."""
+    for kind in ("deal", "deal-green"):
+        told = _sent(kind)
+        _mark_sent(_marks(kind, [l for l in deals if is_told(l, told)]))
+
+
+def _marks(kind: str, deals: list[dict]) -> list[tuple[str, str]]:
+    """The sent_alerts rows for `deals`: one per portal copy of each, so the
+    flat stays told when the group changes."""
+    return [(kind, k) for l in deals
+            for k in dict.fromkeys([_deal_key(l), l["id"], *l.get("_members", ())])]
+
+
 def _best_surplus(l: dict):
     """The monthly surplus under the structure recommended for the listing —
     the dashboard's own rule (engine.financial.shown_surplus)."""
@@ -207,7 +237,12 @@ def qualifying_deals(rules: list[dict] | None = None) -> list[dict]:
     rules = active_rules() if rules is None else rules
     need_grade = any(r.get("grades") for r in rules)
     out = []
-    for l in _db.get_all_active():           # LV-rejected listings are left out
+    active = _db.get_all_active()            # LV-rejected listings are left out
+    copies: dict[str, list[str]] = {}
+    for l in active:
+        if l.get("dup_group"):
+            copies.setdefault(l["dup_group"], []).append(l["id"])
+    for l in active:
         cls = (l.get("cf_class") or l.get("classification") or "").upper()
         best = _best_surplus(l)
         if best is None or l.get("is_dev_project"):
@@ -215,7 +250,8 @@ def qualifying_deals(rules: list[dict] | None = None) -> list[dict]:
         grade = compute_deal_score(l)[1] if need_grade else None
         fits = [r["name"] for r in rules if matches(l, r, grade)]
         if fits:
-            out.append({**l, "_class": cls, "_best": best, "_rules": [n for n in fits if n]})
+            out.append({**l, "_class": cls, "_best": best, "_rules": [n for n in fits if n],
+                        "_members": copies.get(l.get("dup_group"), [])})
     out = one_per_flat(out)
     out.sort(key=lambda l: l.get("market_discount") or 0, reverse=True)
     return out
@@ -226,8 +262,8 @@ def note_existing(rules: list[dict] | None = None) -> int:
     without a message — after you change the rules, so you hear only about
     what comes in from here on. Returns how many were noted."""
     deals = qualifying_deals(rules)
-    _mark_sent([("deal", "__baseline__")] + [("deal", _deal_key(l)) for l in deals]
-               + [("deal-green", _deal_key(l)) for l in deals if l["_class"] == "GREEN"])
+    _mark_sent([("deal", "__baseline__")] + _marks("deal", deals)
+               + _marks("deal-green", [l for l in deals if l["_class"] == "GREEN"]))
     return len(deals)
 
 
@@ -246,15 +282,17 @@ def follow_ups(deals: list[dict]) -> tuple[list[dict], list[dict]]:
     GREEN since, the ones whose price was cut since) — each cut once."""
     told = _sent_at("deal")
     green_told, cut_told = _sent("deal-green"), _sent("deal-cut")
-    known = [l for l in deals if _deal_key(l) in told]
-    greens = [l for l in known if l["_class"] == "GREEN" and _deal_key(l) not in green_told]
+    known = [l for l in deals if is_told(l, told)]
+    greens = [l for l in known if l["_class"] == "GREEN" and not is_told(l, green_told)]
     hist = _db.get_price_history({l["id"] for l in known}) if known else {}
     cuts = []
     for l in known:
         h = hist.get(l["id"]) or {}
-        if (h.get("last_change_pct") or 0) < 0 and (h.get("last_change_at") or "") > told[_deal_key(l)]:
-            key = f"{_deal_key(l)}@{h['last_change_at']}"
-            if key not in cut_told:
+        since = min(told[k] for k in _told_keys(l) if k in told)
+        if (h.get("last_change_pct") or 0) < 0 and (h.get("last_change_at") or "") > since:
+            at = h["last_change_at"]
+            key = f"{l['id']}@{at}"
+            if not any(f"{k}@{at}" in cut_told for k in _told_keys(l)):
                 cuts.append({**l, "_cut": h["last_change_pct"], "_key": key})
     return greens, cuts
 
@@ -393,13 +431,34 @@ def build_message(deals, cuts, issues, now: datetime | None = None,
 
 
 # ── The pipeline's step ───────────────────────────────────────────────────────
+def _still_listed(gone: list[dict]) -> set[str]:
+    """The ids among `gone` whose flat another active listing still offers:
+    one portal's ad was withdrawn, the flat wasn't."""
+    from engine.duplicates import is_same_flat
+    if not gone:
+        return set()
+    ids = {g["id"] for g in gone}
+    conn = _db.get_conn()
+    try:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM listings WHERE price_eur > 0 AND size_m2 > 0")
+            if r["is_active"] or r["id"] in ids]
+    finally:
+        conn.close()
+    active = [r for r in rows if r["is_active"]]
+    return {g["id"] for g in rows if g["id"] in ids and any(is_same_flat(g, a) for a in active)}
+
+
 def gone_news() -> list[dict]:
     """Followed flats the dashboard has retired (gone from their portal) that
     weren't announced yet. Only retired ones: a flat merely unseen for a few
-    days may be further down the results than the scrapers read. The first
-    time, the ones already gone are noted, not messaged."""
+    days may be further down the results than the scrapers read. One still
+    listed on another portal waits until that copy goes too. The first time,
+    the ones already gone are noted, not messaged."""
     from engine.backtest import gone_followed
     gone, told = gone_followed(retired_only=True), _sent("gone")
+    listed = _still_listed([g for g in gone if g["id"] not in told])
+    gone = [g for g in gone if g["id"] not in listed]
     if not told:
         _mark_sent([("gone", "__baseline__")] + [("gone", g["id"]) for g in gone])
         return []
@@ -429,11 +488,12 @@ def _run_news() -> str:
              f"about each new one, price cuts on the deals you track"
              + (", and failed runs or quiet portals." if config.ALERT_FAILURES else "."))
         # A marker row, so a dashboard with no deal yet isn't "first" forever.
-        _mark_sent([("deal", "__baseline__")] + [("deal", _deal_key(l)) for l in deals]
-                   + [("deal-green", _deal_key(l)) for l in deals if l["_class"] == "GREEN"])
+        _mark_sent([("deal", "__baseline__")] + _marks("deal", deals)
+                   + _marks("deal-green", [l for l in deals if l["_class"] == "GREEN"]))
         return f"alerts on: {len(deals)} existing deal(s) noted, none messaged"
-    new = [l for l in deals if _deal_key(l) not in sent_deals]
+    new = [l for l in deals if not is_told(l, sent_deals)]
     now_green, recut = follow_ups(deals)
+    _note_copies(deals)
     sent_cuts = _sent("cut")
     cuts = [t for t in tracked_cuts() if t["_key"] not in sent_cuts]
     done = _sent("issue")
@@ -445,8 +505,8 @@ def _run_news() -> str:
     if not (new or now_green or recut or cuts or issues or gone):
         return "nothing new"
     send(build_message(new, cuts, issues, now_green=now_green, recut=recut, gone=gone))
-    _mark_sent([("deal", _deal_key(l)) for l in new]
-               + [("deal-green", _deal_key(l)) for l in new + now_green if l["_class"] == "GREEN"]
+    _mark_sent(_marks("deal", new)
+               + _marks("deal-green", [l for l in new + now_green if l["_class"] == "GREEN"])
                + [("deal-cut", l["_key"]) for l in recut]
                + [("cut", t["_key"]) for t in cuts]
                + [("issue", k) for k, _line in issues]

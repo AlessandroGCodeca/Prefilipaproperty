@@ -375,3 +375,75 @@ def test_the_rent_comps_claim_no_days_to_let(full_db):
     assert rows and all("Days to let" not in r for r in rows)
     note = type_note("Žilina", 2, rows)
     assert "rental comps" in note and "days" not in note
+
+
+# ── Telegram: one flat, whichever portals list it ────────────────────────────
+def _flat(database, lid, price, *, scraped=5, **over):
+    from modules.cashflow_runner import run_scoring
+    database.upsert_listing(make_listing(lid, price_eur=price, scraped_at=_iso(scraped),
+                                         last_seen_at=_iso(), **over))
+    database.set_lv_status(lid, "UNVERIFIED", "", "no flat LV yet")
+    run_scoring()
+    database.mark_duplicates()
+
+
+def test_a_flat_is_announced_once_however_its_copies_change(db, tg, every_deal_pays):
+    from modules import alerts
+    alerts.run()                                    # the first run's baseline
+    _flat(db, "a", 100_000.0)
+    assert alerts.run().startswith("sent: 1 deal")
+    _flat(db, "b", 100_000.0, scraped=1)            # a second portal: grouped now
+    assert alerts.run() == "nothing new"
+    _flat(db, "c", 99_000.0, scraped=0)             # a cheaper copy: the new primary
+    assert {l["dup_group"] for l in db.get_all_active()} == {"c"}
+    assert alerts.run() == "nothing new"
+    db.deactivate_listings(["https://example.sk/a", "https://example.sk/b"])
+    db.mark_duplicates()                            # only the late copy is left
+    assert alerts.run() == "nothing new"
+
+
+def test_a_flat_told_under_an_older_versions_key_is_still_told(db, tg, every_deal_pays):
+    from modules import alerts
+    _flat(db, "a", 100_000.0)
+    _flat(db, "b", 99_000.0)
+    # What the app recorded while "a" was the primary, before copies counted.
+    alerts._mark_sent([("deal", "__baseline__"), ("deal", "group:a"), ("deal-green", "group:a")])
+    assert alerts.run() == "nothing new"
+    assert all(alerts.is_told(l, alerts._sent("deal")) for l in alerts.qualifying_deals())
+
+
+def test_a_cut_on_a_told_flat_is_a_cut_not_a_new_deal(db, tg, every_deal_pays):
+    from modules import alerts
+    alerts.run()
+    _flat(db, "a", 100_000.0)
+    alerts.run()
+    _flat(db, "b", 100_000.0, scraped=0)
+    _flat(db, "a", 98_000.0)                        # the cut makes "a" the cheapest
+    assert alerts.run() == "sent: 0 deal(s), 0 now GREEN, 1 cut again, 0 gone, 0 tracked " \
+                           "cut(s), 0 issue(s)"
+    assert alerts.run() == "nothing new"
+
+
+def test_another_flat_is_still_new(db, tg, every_deal_pays):
+    from modules import alerts
+    alerts.run()
+    _flat(db, "a", 100_000.0)
+    alerts.run()
+    _flat(db, "z", 80_000.0, size_m2=48.0)
+    assert alerts.run().startswith("sent: 1 deal")
+
+
+def test_a_followed_flat_is_gone_only_when_no_portal_lists_it(db, tg):
+    from modules import alerts
+    for lid in ("a", "b", "old"):
+        size = 80.0 if lid == "old" else 55.0
+        db.upsert_listing(make_listing(lid, price_eur=250_000.0, size_m2=size,
+                                       scraped_at=_iso(9), last_seen_at=_iso()))
+    db.set_starred("a", True)
+    db.set_starred("old", True)
+    db.deactivate_listings(["https://example.sk/old"])
+    alerts.run()                                    # baseline: "old" is noted
+    db.deactivate_listings(["https://example.sk/a"])
+    assert alerts.gone_news() == []                 # "b" still offers it
+    db.deactivate_listings(["https://example.sk/b"])
+    assert [g["id"] for g in alerts.gone_news()] == ["a"]
