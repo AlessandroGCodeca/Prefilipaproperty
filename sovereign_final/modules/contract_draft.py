@@ -89,7 +89,8 @@ def figures_at_price(listing: dict, price: float) -> dict | None:
                                 if l.get("sro_rate_used") is not None and rate is not None
                                 else None),
               sro_running_cost=(l["sro_running_cost_monthly"] * 12
-                                if l.get("sro_running_cost_monthly") is not None else None))
+                                if l.get("sro_running_cost_monthly") is not None else None),
+              hoa_override=l.get("hoa_monthly"))
     kw = {k: v for k, v in kw.items() if v is not None}
     if mkt != "sk":
         kw["market"] = mkt

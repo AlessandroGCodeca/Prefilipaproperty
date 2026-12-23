@@ -528,7 +528,7 @@ changes, or whose district's live rent moves, is re-scored automatically.
 
 Set `PROPERTIES_OWNED` in `.env`: at 2 or more, the next purchase is a 3rd+
 property, NBS caps the loan at **70% LTV** (from 1 Oct 2026), and scoring uses
-that instead of 80%.
+that instead of 80% (your own `LTV_RATIO` stays when it is lower).
 
 ## Live rent comps
 
