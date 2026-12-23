@@ -471,11 +471,13 @@ class Vocabulary:
     # Distress words that may also tell, in part B, how the owner acquired the
     # flat ("Titul nadobudnutia: … výkon rozhodnutia"): no hit there.
     not_in_title: frozenset = frozenset()
+    # Liens' side pledges, which may name no creditor of their own.
+    pledge_labels: frozenset = frozenset()
 
 
 # Where part C (ťarchy — the encumbrances) starts in the report's text:
 # "ČASŤ C: ŤARCHY", "Časť C - Ťarchy", "C. ŤARCHY".
-_PART_C_RE = re.compile(r"cast\s*c\s*[:.\-–]?\s*tarch|(?<!\w)c\s*[.:]\s*tarch")
+_PART_C_RE = re.compile(r"cast\s*c\s*[:.\-–]?\s*tarch\w*|(?<!\w)c\s*[.:]\s*tarch\w*")
 
 
 # Before part C, proceedings on who owns the flat named in the owner's title
@@ -848,6 +850,10 @@ def screen_lv(lv_text, vocabulary: Vocabulary | None = None) -> list[dict]:
             marker = v.creditor_markers[0].search(low[end:stop])
             if marker is not None:
                 sk_stop = stop
+        if marker is None and label in v.pledge_labels and last_lien_at is not None:
+            # A pledge printed under the mortgage it came with, naming no one:
+            # the mortgage's creditor is its creditor.
+            continue
         if marker is not None:
             c_start = end + marker.end()
             c_stop = nxt if sk_stop is None else sk_stop
@@ -951,14 +957,20 @@ _PART_C_BARE_RE = re.compile(r"(?<!\w)cast\s*c(?!\w)")
 # or easement, so an entry holding one is unknown even beside words a rule
 # knows — unless a distress rule already blocks on it.
 _COURT_WORDS = (r"uznesen|neplatn|nesmie(?!\w)|zdrzat|vydrzan|napadnut|zadrzan|neopravnen|"
-                r"nariaden\w*(?!\s+vlad)|vyzv\w*\s+sud|rozsud|zalobc|trestn|konfisk|prepadnut")
+                r"nariaden\w*(?!\s+vlad)|vyzv\w*\s+sud|rozsud|zalobc|trestn|konfisk|prepadnut|"
+                # What happened to the owner, the sale or the debt.
+                r"dedic|zomrel|zosnul|porucitel|sposobilost|opatrovni|nedoplat|vyporiad|odstupen|"
+                r"rezervac|buduc\w*\s+(?:\w+\s+)?zmluv|kupn\w*\s+cen|(?:ne|nie\s+je\s+|nebol\w*\s+)zaplat|"
+                r"neplati(?!\w)|zmenk|uzavrel|"
+                r"hypotek(?!arn)\w*\s+v\s+prospech|"
+                r"(?<!zabezpecenie )(?<!zabezpeceniu )(?<!zabezpecenia )dlh(?:u|om)?\s+(?:\d|voci)")
 _COURT_RE = re.compile(rf"(?<!\w)(?:{_COURT_WORDS})")
 # … and words that make a piece no continuation of the entry before it.
 _SUSPECT_RE = re.compile(
     rf"(?<!\w)(?:{_COURT_WORDS}|sud(?!\w)|sud(?:u|om|e|n\w*)(?!\w)|rozhodnut|prikaz|upovedomen|"
     r"oznamen|zaist|blok|zabran|nemoze|nemozno|povinny(?!\w)|dedic|poruc|likvid|"
     r"vymah|vymoz|danov|coln|sankc|pokut|suhlas|vyhrad|stavebn\w*\s+uzaver|"
-    r"zakaz|obmedz|konan|spor|najom|najm|predaj|prevod(?!\w*\s+vlastnict)|scudz|zatazen|"
+    r"zakaz|obmedz|konan|spor(?!iteln)|najom|najm|predaj|prevod(?!\w*\s+vlastnict)|scudz|zatazen|"
     r"drzb|hrozb|odporuj|zruseni|odstupen|vypoved|vratk|naruse|podozr|policaj|prokurat|"
     r"spravc|exek|insolv|konkurz|zaloz|zaloh|plomb)")
 
@@ -1019,7 +1031,9 @@ _SMALL_WORDS = frozenset("dna pod pre zak zakona ust par rok roku sro spol slove
 _REG_NO_RE = re.compile(
     r"(?<!\w)(?:[VZPR]{1,3}\s*(?:č\.)?\s*[-:]?\s*|č\.\s?z\.\s*:?\s*)\d{1,6}/\d{2,4}(?![\d/])")
 _PIECE_ORDINAL_RE = re.compile(rf"(?<![\w./])\d{{1,3}}\.?\s+(?=[{_CAP}])(?!(?:EUR|SKK|S[Kk])(?!\w))")
-_SENTENCE_RE = re.compile(rf"(?:(?<=\w{{5}})|(?<=\d{{4}})|(?<=\)))[.;]\s+(?=[{_CAP}])")
+# A short word before a full stop may be an abbreviation ("spol. Slovnaft"),
+# unless it ends in a vowel ("v dome. Vlastník").
+_SENTENCE_RE = re.compile(rf"(?:(?<=\w{{5}})|(?<=\w{{3}}[aeiouyáéíóúýäô])|(?<=\d{{4}})|(?<=\)))[.;]\s+(?=[{_CAP}])")
 _NEW_LINE_RE = re.compile(rf"(?<![,:\-–])[ \t]*\n\s*(?=[{_CAP}\d])")
 
 
@@ -1095,10 +1109,62 @@ def _pieces(text: str, low: str, start: int, stop: int) -> list[tuple[int, int, 
     return [(a, b, *cuts[a]) for a, b in zip(at, at[1:] + [stop]) if a < b]
 
 
+# The words an ordinary lien's or easement's entry is written in, by how they
+# begin (folded). Names and places are capitalised; any other word in lower
+# case ("…, vlastník bol …", "…, zmenka na …") tells of something else.
+_ORDINARY_WORD_RE = re.compile(
+    r"zalozn|zalozc|zalozen|prav[oaeu]|prosp|podla|zakon|zmluv|uver|hypotek|pohladav|zabezpec|prislus|"
+    r"vysk|vyske|suma|sumy|sume|istin|byt(?:u|y|e|om|ov|och|ove\w*)?$|nebyt|priestor|podiel|spoloc|spolu|"
+    r"cast|zariad|dom(?:u|e|om|ov)?$|pozem|parc|stavb|stavebn|supis|vchod|poschod|podlaz|cisl|znen|"
+    r"dodat|doplnk|zriad|zarucn|nastupc|postup|pravn|zavaz|vklad|vlozen|vlozk|povol|ucink|uzavr|uzatv|zmysl|ustanov|neskor|predpis|"
+    r"vlastnik(?:a|ov)$|vlastnict|ostatn|garaz|pivnic|loggi|balkon|\w*bank(?!rot)|sporitel|pobock|zahranic|konaj|"
+    r"prostrednic|skraten|nazov|sidl|ulic|namest|nabrez|cest[aye]|tried|akci|rucen|registr|okresn|"
+    r"mestsk|krajsk|oddiel|zapis|vratan|vsetk|buduc|sucasn|vznik|ktor|bude|budu|alebo|vlastn[eyu]$|"
+    r"kontokorent|splat|urok|poplat|slovensk|cesk|republik|nehnut|evidov|veden|katast|uzem|obec|obce|"
+    r"okres|medzi|dlznik|dlhu$|veritel|uveden|list(?:e|u|om|iny|ina)?$|porad|prvom|druhom|zmen(?!k)|prevod|"
+    r"fond|rozvoj|byvani|statn|euro?v?$|tis|korun|slov|maxim|hodnot|najviac|ako$|jeho|jej$|nemu$|nich$|nimi$|ich$|tejto|"
+    r"tohto|dalsi|vyplyv|vzniknut|poskyt|menom|zaist|drzitel|organiz|zloz|druh|obchod|spravc|predmet|"
+    r"narok(?:y|ov)$|penazn|existuj|zostat|riadn|mimoriad|kredit|refinanc|bezucel|spotreb|investic|"
+    r"dlhodob|nadobud|osobitn|klient|sadzb|"
+    # An easement's.
+    r"bremen|vecn|spociv|umiest|prevadzk|uziv|udrz|oprav|rekon|moder|uloz|vstup|vjazd|prech|prejaz|"
+    r"prist|peso|pesi|motor|vozid|siet|siete|sieti|energ|elektr|plyn|vod[aoyneu]|kanal|tepl|potrub|"
+    r"pripoj|transf|trafo|rozvod|telek|optic|kabl|kabel|ochran|pasm|rozsah|geometr|plan|vyznac|povinn|"
+    r"strp|trpiet|inzin|techn|verejn|distrib|sustav|zriaden|cinnost|neobmedz|bezodplat|odplat|"
+    r"casovo|dobu|ziaden|zelen|vykon|instal|vybudov|vystavb|odstran|kontrol|zodpoved|vyhrad|stredn|"
+    r"nizk|vysok|napat|vzdus|podzem|nadzem|osob(?:y|a|am|ami)?$|chodz|chodn|komunik|stoj|miest")
+
+
+# "Suché mýto 4,": a street's second word, with its house number.
+_STREET_END_RE = re.compile(rf"[{_CAP}][^\W\d_]*\.?\s+[^\W\d_]+\s+\d{{1,4}}(?:/\d+)?\w?(?:\s*,|\s*$|\s+[{_CAP}])")
+
+
+def _odd_word(piece: str, plow: str) -> bool:
+    """A word in lower case that an ordinary entry isn't written in."""
+    return any(piece[m.start()].islower() and not _ORDINARY_WORD_RE.match(m.group())
+               and not _STREET_END_RE.match(piece, piece.rfind(" ", 0, max(m.start() - 1, 0)) + 1)
+               for m in re.finditer(r"(?<![\w.])[^\W\d_]{4,}(?![\w.])", _SILENT_RES[0].sub(
+                   lambda m: " " * len(m.group()), plow)))
+
+
+def _someone_lives_there(plow: str) -> bool:
+    """The Štátny fond rozvoja bývania is a lender, not someone's home."""
+    return bool(_PERSONAL_USE_RE.search(re.sub(r"rozvoj\w*\s+byvan\w*", " ", plow)))
+
+
+_CLAIM_OF_RE = re.compile(r"pohladav\w*\s+(?:spolocnosti|firmy|veritela)\s+")
+
+
+def _others_claim(piece: str, plow: str, v: Vocabulary) -> bool:
+    """"pohľadávka spoločnosti Pohotovosť": a claim of someone who is no bank."""
+    return any(not is_bank(_creditor_name(piece[m.end():m.end() + _CREDITOR_SPAN], v.name_end),
+                           v.bank_re) for m in _CLAIM_OF_RE.finditer(plow))
+
+
 def _someone_else(piece: str, plow: str, v: Vocabulary, skip: int) -> bool:
     """A bank lien's text goes on to someone's use of the flat, or to a holder
     who is no bank — past its own creditor, the first `skip`."""
-    return bool(_PERSONAL_USE_RE.search(plow)) or any(
+    return _someone_lives_there(plow) or _others_claim(piece, plow, v) or any(
         not is_bank(_creditor_name(piece[m.end():m.end() + _CREDITOR_SPAN], v.name_end), v.bank_re)
         for m in list(_CREDITOR_MARKERS[0].finditer(plow))[skip:])
 
@@ -1129,13 +1195,15 @@ def _unknown_pieces(text: str, low: str, start: int, stop: int,
                                          plow))
             lien = all(h[3] == "lien" for h in inside)
             beside = lien and _someone_else(piece, plow, v, 1)
-            if _COURT_RE.search(rest) or pending or beside:
+            if _COURT_RE.search(rest) or pending or beside or (lien and _odd_word(piece, plow)):
                 out.append((a + (letter.start() if letter else 0), b))
             continue
         if letter is None or _silent(piece, plow):
             continue
         suspect = _SUSPECT_RE.search(_SILENT_RES[0].sub(" ", plow))
-        if known and not suspect and not (lien and _someone_else(piece, plow, v, 0)):
+        if (known and not suspect and not _someone_lives_there(plow)
+                and not _odd_word(piece, plow) and not _others_claim(piece, plow, v)
+                and not (lien and _someone_else(piece, plow, v, 0))):
             town = _after_town(plow)
             rest = re.search(r"[^\W\d_]", piece[town:]) if town else None
             # A "P 5/2024" is a poznámka's own number: its words are a note.

@@ -250,6 +250,7 @@ VOCABULARY = Vocabulary(
     reference_before=_REFERENCE_BEFORE, bank_re=_BANK_RE, name_end=_NAME_END,
     tier=_tier, entry_no_re=_ENTRY_NO_CZ_RE, distress_lien_prefix="exeku",
     reference_needs_same_entry=True,
+    pledge_labels=frozenset({"závazek k zástavnímu právu"}),
 )
 _PLOMBA_ONLY = Vocabulary(
     rules=tuple((label, kind, re.compile(pat)) for label, kind, pat in _RULES

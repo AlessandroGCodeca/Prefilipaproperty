@@ -718,3 +718,73 @@ def test_the_card_shows_an_unreachable_register_as_a_warning(monkeypatch):
     monkeypatch.setattr(seller_check, "owners", lambda *a: [])
     dd._seller_checks({"id": "x"}, "x", False, False)
     assert [n for n, t in shown if "R:" in t] == ["warning", "success"]
+
+
+# ── Ordinary liens stay clean; what is joined to one is still read ───────────
+_DEED = ("ČASŤ A: MAJETKOVÁ PODSTATA Byty Vchod 3 2.p. Byt č. 23 ČASŤ B: VLASTNÍCI A INÉ "
+         "OPRÁVNENÉ OSOBY 1 Novák Ján r. Novák, Hlavná 7, 811 01 Bratislava, SR "
+         "Spoluvlastnícky podiel 1/1 Titul nadobudnutia: Kúpna zmluva V 100/2015 ČASŤ C: ŤARCHY ")
+_BANK_ENTRY = ("1 Záložné právo v prospech Tatra banka, a.s., Hodžovo námestie 3, 811 06 "
+               "Bratislava, IČO: 00686930, na byt č. 23, V 101/2015 zo dňa 4.4.2015 - č.z. 55/15")
+_OWNERS_ENTRY = ("Zákonné záložné právo podľa § 15 zák. č. 182/1993 Z.z. v prospech ostatných "
+                 "vlastníkov bytov a nebytových priestorov v dome")
+_GRID_ENTRY = ("Vecné bremeno - právo umiestnenia a prevádzky elektroenergetických zariadení v "
+               "prospech Západoslovenská distribučná, a.s., Čulenova 6, Bratislava, "
+               "IČO 36361518, Z 3300/2012 - č.z. 88/12")
+
+
+@pytest.mark.parametrize("entry", [
+    # "Sporiteľňa" is no "spor", and the housing fund's "bývania" no one's home.
+    "Záložné právo podľa V 2300/2018 v prospech Slovenskej sporiteľne, a.s., Tomášikova 48, "
+    "832 37 Bratislava, IČO 00151653 na zabezpečenie pohľadávky vo výške 85 000 EUR - 410/18",
+    "Záložné právo podľa V 900/2020 v prospech Prvá stavebná sporiteľňa, a.s., Bajkalská 30, "
+    "829 48 Bratislava, IČO: 31335004 na zabezpečenie dlhu vo výške 40 000 EUR",
+    "Záložné právo v prospech Štátny fond rozvoja bývania, Lamačská cesta 8, Bratislava, "
+    "IČO 31749542 - V 77/2008",
+    "Záložné právo v prospech mBank S.A., Prosta 18, Varšava, konajúca prostredníctvom mBank "
+    "S.A., pobočka zahraničnej banky, Pribinova 10, Bratislava, IČO: 36819638, V 77/2020",
+    "Záložné právo v prospech Slovenská sporiteľňa a.s. Suché mýto 4 Bratislava, V 300/2005",
+    "Vklad záložného práva č. V 4521/2017 zo dňa 03.08.2017 v prospech ČSOB, a.s., Žižkova 11, "
+    "811 02 Bratislava, IČO: 36854140 - č.z. 1200/17",
+    _BANK_ENTRY, _OWNERS_ENTRY + ".", _GRID_ENTRY,
+    _BANK_ENTRY + " " + _OWNERS_ENTRY + ". " + _GRID_ENTRY])
+def test_an_ordinary_lien_or_easement_is_clean(entry):
+    from modules.debt_bot import _parse_lv
+    from modules.lv_screen import unrecognised_entries
+    assert unrecognised_entries(_DEED + entry) == []
+    assert _parse_lv(_DEED + entry)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("joined", [", ", "; ", " - ", " ", ". ", " 2 ", "\n"])
+@pytest.mark.parametrize("tail", [
+    "vlastník zomrel 1.2.2024", "dedičské konanie 5D/12/2024", "daňový nedoplatok voči mestu",
+    "zmluva o budúcej kúpnej zmluve s Kováč Peter", "vlastník bol zbavený spôsobilosti na "
+    "právne úkony", "rezervácia bytu pre Kováč Peter", "kúpna cena nebola zaplatená",
+    "dohoda o vyporiadaní BSM nie je právoplatná", "odstúpenie od kúpnej zmluvy",
+    "hypotéka v prospech Kováč Peter", "dlh 40 000 EUR voči Kováč Peter",
+    "byt užíva Kováčová Mária do smrti", "v dome sa neplatí fond opráv",
+    # None of these has a word a rule knows: only an ordinary entry's own
+    # words may follow it.
+    "právo prvokúpy pre Peter Malý", "nehnuteľnosť je predmetom reštitúcie",
+    "pohľadávka spoločnosti Pohotovosť, s.r.o.", "príklep udelený dňa 3.3.2024",
+    "osobný bankrot vlastníka", "zmenka na 20 000 EUR", "výzva Sociálnej poisťovne",
+    "dom určený na asanáciu"])
+def test_an_unknown_entry_joined_to_an_ordinary_one_is_never_clean(joined, tail):
+    from modules.debt_bot import _parse_lv
+    from modules.lv_screen import unrecognised_entries
+    for before in (_BANK_ENTRY, _OWNERS_ENTRY, _GRID_ENTRY):
+        for words in (tail, tail[0].upper() + tail[1:]):
+            deed = _DEED + before + joined + words
+            assert _parse_lv(deed)["status"] == "REJECT" or unrecognised_entries(deed), deed
+
+
+def test_a_czech_banks_pledge_printed_under_its_mortgage_names_no_one(verdict):
+    from modules.lv_screen_cz import screen_lv_cz
+    lien = ("o Zástavní právo smluvní Oprávnění pro {} Povinnost k Jednotka: č. 101/5 Listina "
+            "Smlouva V-101/2015-702 Související zápisy Závazek nezajistit zást. pr. ve "
+            "výhodnějším pořadí nový dluh Listina Smlouva V-101/2015-702 Závazek neumožnit "
+            "zápis nového zást. práva namísto starého Listina Smlouva V-101/2015-702")
+    bank = screen_lv_cz(lien.format("Česká spořitelna, a.s., Praha, RČ/IČO: 45244782"))
+    assert [e["blocking"] for e in bank] == [False]
+    private = screen_lv_cz(lien.format("Malý Petr, Hlavní 1, Brno"))
+    assert [e["blocking"] for e in private] == [True]
