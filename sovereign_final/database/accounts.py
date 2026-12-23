@@ -267,6 +267,19 @@ def delete(username: str) -> None:
         conn.close()
 
 
+def password_mark(username: str) -> str:
+    """A short digest of the account's stored hash: it changes with the
+    password, so a page can tell that it was logged in with an older one."""
+    conn = _db.get_conn()
+    try:
+        _ensure(conn)
+        row = conn.execute("SELECT pw_hash FROM accounts WHERE username = ?",
+                           (normalize(username),)).fetchone()
+    finally:
+        conn.close()
+    return hashlib.sha256(row["pw_hash"].encode()).hexdigest()[:16] if row else ""
+
+
 def check_password(username: str, password: str) -> bool:
     """Is it this account's password? (Changing one's own password asks for
     the current one.) Unlike authenticate(), records no login."""

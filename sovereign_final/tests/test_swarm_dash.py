@@ -344,3 +344,79 @@ def test_a_step_that_fails_without_a_message_is_a_failure(tmp_path):
     step.write_text("raise AssertionError", encoding="utf-8")
     _, err, timed_out = actions._run_in_subprocess("runpy", "run_path", {"path_name": str(step)})
     assert not timed_out and "AssertionError" in err
+
+
+# ── Smaller ones ─────────────────────────────────────────────────────────────
+def test_removing_an_owned_flat_asks_first(flats):
+    """One click deleted the flat and every month typed for it, for good."""
+    from database.portfolio import get_ledger, get_owned_flats, save_owned_flat, set_ledger_month
+    fid = save_owned_flat({"name": "Mine", "price": 80_000})
+    set_ledger_month(fid, "2026-01", 500, 100)
+    at = run_app()
+    assert at.button(key=f"pf_del_{fid}").disabled
+    at.checkbox(key=f"pf_sure_{fid}").set_value(True).run()
+    at.button(key=f"pf_del_{fid}").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert get_owned_flats() == [] and get_ledger() == []
+
+
+def test_a_flat_at_exactly_the_median_sorts_above_one_over_it():
+    """A discount of 0.0 was taken for "no benchmark" and put last."""
+    from dashboard.tabs.snag_list import sort_listings
+    rows = [{"id": "over", "market_discount": -0.2}, {"id": "at", "market_discount": 0.0},
+            {"id": "none", "market_discount": None}, {"id": "under", "market_discount": 0.1}]
+    got = [r["id"] for r in sort_listings(rows, "Biggest discount", None)]
+    assert got == ["under", "at", "over", "none"]
+
+
+def test_a_filter_that_hides_every_auction_says_so(flats):
+    """It said none was on record and offered to read the register again."""
+    from database.auctions import upsert_auction
+    day = (datetime.now(timezone.utc) + timedelta(days=20)).date().isoformat()
+    upsert_auction({"act_id": "a1", "auction_date": day, "municipality": "Trnava",
+                    "subject_kind": "Nehnuteľná vec"})
+    from database.auctions import get_auctions
+    assert len(get_auctions()) == 1
+    at = run_app()
+    at.text_input(key="auct_town").set_value("Poprad").run()
+    assert not [i for i in at.info if "No auction on record" in i.value]
+    assert [i for i in at.info if "1 on record" in i.value]
+
+
+def test_the_offer_sheet_leaves_out_a_size_it_does_not_know():
+    import io
+
+    from modules.offer_sheet import build_offer_sheet
+    from pypdf import PdfReader
+    pdf = build_offer_sheet({"id": "x", "title": "Byt", "price_eur": 90_000.0, "size_m2": None}, [])
+    text = "".join(p.extract_text() for p in PdfReader(io.BytesIO(bytes(pdf))).pages)
+    assert "0 m²" not in text
+
+
+def test_a_new_password_logs_out_the_accounts_other_browsers(flats, monkeypatch):
+    """A password is reset because someone else may know it: that person's
+    open page stayed logged in."""
+    import config
+    from dashboard import login
+    from database import accounts
+    monkeypatch.setattr(config, "SIGNUP_PASSWORD", "the three of us know this")
+    login.reset_attempts()
+    old, new = "a first long password", "quite another password"
+    accounts.create("alex", old)
+
+    def log_in(pw):
+        at = AppTest.from_file(APP, default_timeout=120).run()
+        next(t for t in at.text_input if t.label == "Username").set_value("alex")
+        next(t for t in at.text_input if t.label == "Password").set_value(pw)
+        next(b for b in at.button if b.label == "LOG IN").click().run()
+        assert at.session_state["_authed"]
+        return at
+    mine, other = log_in(old), log_in(old)
+    for key, text in (("acct_old", old), ("acct_new1", new), ("acct_new2", new)):
+        mine.text_input(key=key).set_value(text)
+    next(b for b in mine.button if b.label == "CHANGE PASSWORD").click().run()
+    mine.run()
+    assert mine.session_state["_authed"]                # not the one who changed it
+    other.run()
+    assert "_authed" not in other.session_state
+    login.reset_attempts()

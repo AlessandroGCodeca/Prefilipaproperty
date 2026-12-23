@@ -177,6 +177,10 @@ def render(v) -> None:
                     f'rent {m.get("rent_received") or 0:,.0f} · costs {m.get("costs") or 0:,.0f}'
                     f'{" · empty " + str(m["vacant_days"]) + " d" if m.get("vacant_days") else ""}'
                     f'</span></div>' for m in done), unsafe_allow_html=True)
-            if st.button("🗑 Remove this flat", key=f"pf_del_{f['id']}", disabled=disabled):
+            # Its months go with it and can't be brought back, so it takes a tick.
+            sure = st.checkbox("Yes, remove this flat and its months", key=f"pf_sure_{f['id']}",
+                               disabled=disabled)
+            if st.button("🗑 Remove this flat", key=f"pf_del_{f['id']}",
+                         disabled=disabled or not sure):
                 delete_owned_flat(f["id"])
                 st.rerun()
