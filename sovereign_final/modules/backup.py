@@ -76,6 +76,10 @@ _DATED = re.compile(r"^(sovereign-|your-data-)(\d{4}-\d{2}-\d{2})\.(db\.gz|db|js
 PRE_RESTORE_PREFIX = "pre-restore-"
 # ... and when that file was damaged: the file itself, moved out of the way.
 DAMAGED_SUFFIX = ".damaged.db"
+# What a run that died leaves in backups/: this module's own unfinished files,
+# and the side files of a finished copy.
+_LEFTOVER = re.compile(r"^(sovereign-|your-data-|pre-restore-).*"
+                       r"(\.part(-wal|-shm|-journal)?|\.db-(wal|shm))$")
 # The files SQLite keeps beside a database.
 _SIDE_FILES = ("-wal", "-shm", "-journal")
 # How long a copy waits for another program's lock before it gives up.
@@ -353,9 +357,8 @@ def _sweep_leftovers() -> None:
     for path in (*glob.glob(os.path.join(glob.escape(DATA_DIR), ".backup-*")),
                  *glob.glob(os.path.join(glob.escape(DATA_DIR), ".unpacked-*")),
                  *glob.glob(os.path.join(glob.escape(DATA_DIR), ".restoring-*")),
-                 *glob.glob(os.path.join(glob.escape(BACKUP_DIR), "*.part*")),
-                 *glob.glob(os.path.join(glob.escape(BACKUP_DIR), "*.db-shm")),
-                 *glob.glob(os.path.join(glob.escape(BACKUP_DIR), "*.db-wal"))):
+                 *(p for p in glob.glob(os.path.join(glob.escape(BACKUP_DIR), "*"))
+                   if _LEFTOVER.match(os.path.basename(p)))):
         # A damaged database's own write-ahead log is kept with it.
         if path.endswith(tuple(DAMAGED_SUFFIX + s for s in _SIDE_FILES)):
             continue
@@ -548,35 +551,68 @@ def _pre_restore_path(suffix: str = ".db") -> str:
     return path + suffix
 
 
+def _live_damage() -> str | None:
+    """What is wrong with the live database, read through from end to end;
+    None when it is sound. Only the live file itself decides this, never an
+    error of a copy: a backup folder that fails says nothing about it. Raises
+    BackupError when it can't be looked at (locked, no permission)."""
+    try:
+        conn = database.get_conn()
+        try:
+            rows = [r[0] for r in conn.execute("PRAGMA quick_check").fetchall()]
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as e:
+        if not _is_damage(e):
+            raise _not_restored(e) from e
+        return str(e)
+    return None if rows == ["ok"] else "; ".join(rows[:3])
+
+
 def save_live_copy() -> str | None:
     """Copy the live database to backups/pre-restore-<time>.db (SQLite's
     online backup) and return its path; None when it holds nothing yet.
 
     It asks the database the app uses (database.get_conn) rather than looking
-    for config.SQLITE_PATH on disk: that is the one the restore overwrites."""
-    src = database.get_conn()
+    for config.SQLITE_PATH on disk: that is the one the restore overwrites.
+    As in backup_database, SQLite writes only beside the live database, and
+    the finished file is then moved across."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = os.path.join(DATA_DIR, f".restoring-{os.getpid()}-live.db")
+    part = None
     try:
-        if not src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
-            return None
+        src = database.get_conn()
+        try:
+            if not src.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                return None
+            _copy_to_file(src, tmp)
+        finally:
+            src.close()
+        problem = integrity_problem(tmp)
+        if problem:
+            raise BackupError(f"the copy of the live database is not sound ({problem})")
         os.makedirs(BACKUP_DIR, exist_ok=True)
         target = _pre_restore_path()
         part = target + ".part"
-        _copy_to_file(src, part)
+        shutil.copyfile(tmp, part)
+        _private(part)
+        os.replace(part, target)
     finally:
-        src.close()
-    if integrity_problem(part):
-        # It opens, but parts of it can't be read: kept, under the name that
-        # says a restore of it would be refused.
-        target = target.removesuffix(".db") + DAMAGED_SUFFIX
-    os.replace(part, target)
+        _remove_db(tmp)
+        if part:
+            with contextlib.suppress(OSError):
+                os.remove(part)
     return target
 
 
-def _live_accounts() -> tuple[str, list[dict]] | None:
+def _live_accounts(damaged: bool = False) -> tuple[str, list[dict]] | None:
     """(the accounts table's CREATE statement, its rows), or None when the
-    live database has no account."""
-    conn = database.get_conn()
+    live database has no account. From a `damaged` one, whatever SQLite can
+    still reach: a file cut short is otherwise refused as a whole."""
+    conn = sqlite3.connect(database.SQLITE_PATH) if damaged else database.get_conn()
     try:
+        if damaged:
+            conn.execute("PRAGMA writable_schema=ON")
         made = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' "
                             "AND name = 'accounts'").fetchone()
         if not made:
@@ -586,6 +622,9 @@ def _live_accounts() -> tuple[str, list[dict]] | None:
         rows = [dict(zip(names, r)) for r in cur.fetchall()]
     finally:
         conn.close()
+    if damaged:                         # a row read as nonsense is no login
+        rows = [r for r in rows if all(isinstance(r.get(k), str)
+                                       for k in ("username", "pw_hash", "role", "created_at"))]
     return (made[0], rows) if rows else None
 
 
@@ -598,7 +637,7 @@ def _keep_accounts(conn, accounts: tuple[str, list[dict]]) -> None:
     conn.execute("DROP TABLE IF EXISTS accounts")
     conn.execute(sql)
     for r in rows:
-        conn.execute(f"INSERT INTO accounts ({', '.join(r)}) "
+        conn.execute(f"INSERT OR IGNORE INTO accounts ({', '.join(r)}) "
                      f"VALUES ({', '.join('?' * len(r))})", tuple(r.values()))
     conn.commit()
 
@@ -669,6 +708,24 @@ def _replace_damaged(prepared: str) -> str:
     return target
 
 
+def _prepare(path: str, accounts, prepared: str) -> int:
+    """The backup at `path` as a finished database file at `prepared`, with
+    the live database's `accounts` in it. Returns how many it has."""
+    with _plain(path) as plain:
+        src = _open_to_read(plain)
+        try:
+            _copy_to_file(src, prepared)
+        finally:
+            src.close()
+    conn = sqlite3.connect(prepared)
+    try:
+        if accounts:
+            _keep_accounts(conn, accounts)
+        return _count_accounts(conn)
+    finally:
+        conn.close()
+
+
 def restore_database(path: str) -> str | None:
     """Replace the live database's contents with the backup at `path` (a .db
     or a .db.gz). Stop the scheduler first: a run in progress would keep
@@ -680,63 +737,64 @@ def restore_database(path: str) -> str | None:
 
     The copy is prepared in a file of its own and goes into the live database
     in one transaction: a restore that fails midway leaves the live database
-    as it was. A live file SQLite can't read any more is moved to
+    as it was. A live file that is damaged (_live_damage) is moved to
     backups/pre-restore-<time>.damaged.db (the path returned then) and the
-    copy takes its place. One that is only locked is left alone, and
-    BackupError says so. Accounts stay the live database's (_keep_accounts)."""
+    copy takes its place. One that is only locked, or that can't be saved
+    first, is left alone, and BackupError says so. Accounts stay the live
+    database's (_keep_accounts)."""
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
     problem = integrity_problem(path)
     if problem:
         raise BackupError(f"{path} is not a sound database ({problem}) — nothing was restored")
     missing = not os.path.exists(database.SQLITE_PATH)
-    saved, accounts, damage = None, None, None
+    damage = _live_damage()
+    # On their own: a page gone bad among the listings doesn't cost the logins.
+    accounts = None
     try:
-        saved = save_live_copy()
-        accounts = _live_accounts()
+        accounts = _live_accounts(damaged=bool(damage))
     except sqlite3.DatabaseError as e:
-        if not _is_damage(e):
+        if not damage:
             raise _not_restored(e) from e
-        damage = e
-    except BackupError as e:
-        raise BackupError(f"{e} — nothing was restored") from e
+    # A damaged file can also simply seem to have none.
+    unread = bool(damage) and not accounts
+    saved = None
+    if not damage:
+        try:
+            saved = save_live_copy()
+        except (BackupError, sqlite3.Error, OSError) as e:
+            raise BackupError(f"the live database couldn't be saved first ({e}) — "
+                              f"nothing was restored") from e
     os.makedirs(DATA_DIR, exist_ok=True)
     prepared = os.path.join(DATA_DIR, f".restoring-{os.getpid()}.db")
     try:
-        with _plain(path) as plain:
-            src = sqlite3.connect(plain)
-            try:
-                _copy_to_file(src, prepared)
-            finally:
-                src.close()
-        conn = sqlite3.connect(prepared)
         try:
-            if accounts:
-                _keep_accounts(conn, accounts)
-            logins = _count_accounts(conn)
-        finally:
-            conn.close()
+            logins = _prepare(path, accounts, prepared)
+        except (BackupError, sqlite3.Error, OSError) as e:
+            raise BackupError(f"the backup couldn't be made ready ({e}) — "
+                              f"nothing was restored") from e
         if not damage:
             try:
                 _write_over_live(prepared)
             except sqlite3.DatabaseError as e:
-                if not _is_damage(e):
+                damage = _live_damage()
+                if not damage:
                     raise _not_restored(e) from e
-                damage = e
             except BackupError as e:
                 raise BackupError(f"{e} — nothing was restored") from e
         if damage:
-            log.warning(f"⚠ The live database is damaged ({damage}): it is moved aside, and the "
-                        f"backup takes its place.")
-            saved = _replace_damaged(prepared)
+            moved = _replace_damaged(prepared)
+            log.warning(f"⚠ The live database was damaged ({damage}). It is kept as {moved}, "
+                        f"and the backup took its place.")
+            saved = saved or moved
     finally:
         _remove_db(prepared)
     if missing:                         # made just now, perhaps by root
         for p in (database.SQLITE_PATH, *(database.SQLITE_PATH + s for s in _SIDE_FILES)):
             _private(p)
-    if damage and not accounts:
-        log.warning("⚠ The damaged database's logins couldn't be read: the accounts are the "
-                    "backup's, passwords included."
+    if unread:
+        log.warning("⚠ No logins could be read from the damaged database: the accounts are "
+                    "the backup's, passwords included."
                     + ("" if logins else " It has none, so the dashboard opens WITHOUT A LOGIN "
                        "unless SIGNUP_PASSWORD or DASHBOARD_PASSWORD is set in .env: set one "
                        "before anyone else can reach it."))

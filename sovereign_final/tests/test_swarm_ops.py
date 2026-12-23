@@ -78,8 +78,10 @@ def test_a_backup_is_restored_over_a_damaged_live_database(live, damage):
     assert [n for n in _data_files(live) if not n.startswith("sovereign.db")] == []
 
 
-def test_a_live_database_with_an_unreadable_table_is_kept_as_damaged(live):
+def test_a_live_database_with_an_unreadable_table_keeps_its_logins(live, caplog):
+    from database import accounts
     path, _ = backup.backup_database(date(2026, 12, 1))
+    accounts.create("alex", "correct horse battery")
     _checkpoint(live)
     conn = sqlite3.connect(live)
     page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'listings'").fetchone()[0]
@@ -88,9 +90,29 @@ def test_a_live_database_with_an_unreadable_table_is_kept_as_damaged(live):
     with open(live, "r+b") as f:
         f.seek((page - 1) * size)
         f.write(b"\xff" * size)
+    hurt = live.read_bytes()
     saved = backup.restore_database(path)
     assert _ids() == {"kept"}
+    # The page gone bad was a listings page: the logins are still today's.
+    assert accounts.check_password("alex", "correct horse battery")
+    assert "WITHOUT A LOGIN" not in caplog.text
     assert saved.endswith(backup.DAMAGED_SUFFIX) and backup.integrity_problem(saved)
+    with open(saved, "rb") as f:
+        assert f.read() == hurt
+
+
+def test_a_live_database_cut_short_keeps_its_logins(live):
+    from database import accounts
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    accounts.create("alex", "correct horse battery")
+    for i in range(300):
+        db.upsert_listing(make_listing(f"n{i}", description="x" * 900))
+    _checkpoint(live)
+    with open(live, "r+b") as f:
+        f.truncate(live.stat().st_size - 40 * 4096)
+    backup.restore_database(path)
+    assert _ids() == {"kept"}
+    assert accounts.check_password("alex", "correct horse battery")
 
 
 def test_two_restores_in_a_second_keep_both_copies(live, monkeypatch):
@@ -134,6 +156,90 @@ def test_a_failed_restore_puts_the_damaged_file_back(live, monkeypatch):
         backup.restore_database(path)
     assert live.read_bytes() == hurt
     assert _data_files(live) == ["sovereign.db"]
+
+
+class _Failing(sqlite3.Connection):
+    """A connection whose journal_mode and backup fail as SQLite does where it
+    can't share memory (some Docker bind mounts) or the disk gives out."""
+    code = None
+
+    def _check(self):
+        if self.code is not None:
+            e = sqlite3.OperationalError("disk I/O error")
+            e.sqlite_errorcode = self.code
+            raise e
+
+    def execute(self, sql, *a):
+        if "journal_mode" in sql:
+            self._check()
+        return super().execute(sql, *a)
+
+    def backup(self, *a, **k):
+        self._check()
+        return super().backup(*a, **k)
+
+
+def _fails_where(monkeypatch, bad, code=sqlite3.SQLITE_IOERR | (20 << 8)):
+    """Make SQLite fail on every file for which bad(path) holds."""
+    real = sqlite3.connect
+
+    def connect(path, *a, **k):
+        conn = real(path, *a, **{**k, "factory": _Failing})
+        conn.code = code if bad(str(path)) else None
+        return conn
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+
+def test_a_backup_folder_sqlite_cant_use_doesnt_condemn_the_live_database(live, monkeypatch):
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    db.upsert_listing(make_listing("later"))
+    _fails_where(monkeypatch, lambda p: "backups" in p)
+    saved = backup.restore_database(path)
+    assert _ids() == {"kept"} and not saved.endswith(backup.DAMAGED_SUFFIX)
+    monkeypatch.undo()
+    assert backup.integrity_problem(saved) is None
+
+
+def _refuses(live, path):
+    """The restore says why it stopped, and the live database is as it was."""
+    with pytest.raises(backup.BackupError, match="nothing was restored"):
+        backup.restore_database(path)
+    assert _ids() == {"kept", "later"}
+    assert not [n for n in _data_files(live) if not n.startswith("sovereign.db")]
+    assert not [n for n in os.listdir(backup.BACKUP_DIR) if "damaged" in n or "part" in n]
+
+
+def test_no_restore_when_the_live_database_cant_be_saved_first(live, monkeypatch):
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    db.upsert_listing(make_listing("later"))
+
+    def unplugged(src, dst, **k):
+        with open(dst, "wb") as f:
+            f.write(b"half")
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(backup.shutil, "copyfile", unplugged)
+    _refuses(live, path)
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR])
+def test_no_restore_when_the_copy_cant_be_prepared(live, monkeypatch, code):
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    db.upsert_listing(make_listing("later"))
+    pid = os.getpid()
+    _fails_where(monkeypatch, lambda p: p.endswith(f".restoring-{pid}.db"), code)
+    _refuses(live, path)
+
+
+def test_an_io_error_while_writing_over_a_sound_database_is_no_damage(live, monkeypatch):
+    path, _ = backup.backup_database(date(2026, 12, 1))
+    db.upsert_listing(make_listing("later"))
+
+    def fails(prepared):
+        e = sqlite3.OperationalError("disk I/O error")
+        e.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        raise e
+    monkeypatch.setattr(backup, "_write_over_live", fails)
+    _refuses(live, path)
 
 
 def test_a_restore_that_fails_midway_leaves_the_live_database(live, monkeypatch):
@@ -256,7 +362,7 @@ def test_what_a_killed_backup_left_is_swept_by_the_next_run(live):
     left += [live.parent.parent / "backups" / n for n in
              ("sovereign-2026-11-01.db.gz.part", "pre-restore-2026-11-01_100000.db-shm")]
     kept = [live.parent.parent / "backups" / n for n in
-            ("pre-restore-2026-11-01_100000.db", "pre-restore-2026-11-02_100000.damaged.db-wal")]
+            ("holiday.parts.xlsx", "film.part", "pre-restore-2026-11-01_100000.db", "pre-restore-2026-11-02_100000.damaged.db-wal")]
     for p in left + kept:
         p.write_bytes(b"x")
         os.utime(p, (old, old))
