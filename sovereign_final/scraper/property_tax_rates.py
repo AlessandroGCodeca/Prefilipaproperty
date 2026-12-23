@@ -401,6 +401,24 @@ class Blocked(Exception):
     """The site refused an automated request."""
 
 
+# fetch()'s reason when no server answered at all: a dead or resetting site,
+# or this computer without a network (modules.tax_rates tells which).
+NO_CONNECTION = "the site refused or reset the connection"
+
+
+def online() -> bool:
+    """Whether this computer reaches the internet: either of two official
+    hosts this module reads anyway gives any answer."""
+    import requests
+    for url in (CUET, WIKIDATA):
+        try:
+            requests.head(url, timeout=10)
+            return True
+        except requests.RequestException:
+            continue
+    return False
+
+
 _BLOCK_MARKERS = re.compile(
     r"captcha|cf-chl|challenge-platform|access forbidden|access denied|request rejected|"
     r"are you a (?:human|robot)|ddos protection|bot protection|unusual traffic")
@@ -480,10 +498,9 @@ def doc_from_bytes(url: str, content: bytes, content_type: str = "",
 
 def _get(url: str, session=None, timeout: float = 45):
     """GET through ScraperAPI when it is configured, as the listing scrapers
-    do; otherwise directly, with the browser headers but without "br" in
-    Accept-Encoding. Brotli isn't installed, so requests can't unpack a
-    Brotli answer, and bratislava.sk, humenne.sk and spisskanovaves.eu send
-    one whenever it is offered: the page came back as unreadable bytes."""
+    do; otherwise directly, with the same browser headers. They must not offer
+    "br": bratislava.sk, humenne.sk and spisskanovaves.eu send Brotli whenever
+    it is offered, which requests can't unpack here."""
     import requests
     from config import SCRAPER_API_KEY
     from scraper._http import BROWSER_HEADERS, get
@@ -491,7 +508,7 @@ def _get(url: str, session=None, timeout: float = 45):
         return get(url, session=session, timeout=int(timeout))
     s = session or requests.Session()
     try:
-        s.headers.update({**BROWSER_HEADERS, "Accept-Encoding": "gzip, deflate"})
+        s.headers.update(BROWSER_HEADERS)
         return s.get(url, timeout=timeout)       # the body is read before the close
     finally:
         if session is None:
@@ -514,7 +531,7 @@ def fetch(url: str, session=None, timeout: float = 45, retry: bool = True) -> Do
     except requests.exceptions.SSLError as e:
         raise Blocked(f"secure connection failed ({type(e).__name__})") from None
     except requests.exceptions.ConnectionError:
-        raise Blocked("the site refused or reset the connection") from None
+        raise Blocked(NO_CONNECTION) from None
     except requests.exceptions.Timeout:
         raise Blocked("the site did not answer in time") from None
     if resp.status_code in (401, 403, 405, 429):
@@ -720,6 +737,7 @@ class TownResult:
     unread_newer: list[str] = field(default_factory=list)   # newer, about flats, no rate read
     problems: list[str] = field(default_factory=list)       # what couldn't be read, and why
     blocked: str = ""                   # the start page itself was refused
+    answered: bool = False              # some server answered, if only to refuse
     fetched: int = 0
     visited: list[tuple[str, str]] = field(default_factory=list)   # (url, what it gave)
 
@@ -772,6 +790,7 @@ def _from_cuet(town: Town, year: int, session, fetcher, res: TownResult, budget:
             res.problems.append(f"CUET: {url}: {e}")
             res.visited.append((url, f"CUET failed: {e}"))
             return None
+        res.answered = True
         return doc
 
     search = cuet_search_url(town.cuet, date(year - CUET_YEARS, 1, 1))
@@ -821,7 +840,10 @@ def check_town(town: Town, year: int, session=None, delay: float = 0.4,
         res.fetched += 1
         try:
             doc = fetcher(url, session)
+            res.answered = True
         except Blocked as b:
+            if str(b) != NO_CONNECTION:
+                res.answered = True
             if depth == 0:
                 res.blocked = str(b)
             res.problems.append(f"{label or url}: {b}")

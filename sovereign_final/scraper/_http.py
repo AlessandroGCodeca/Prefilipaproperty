@@ -13,12 +13,15 @@ home connection). With it, SCRAPER_API_MODE decides (EF4):
             portal refuses), as before EF4.
   off       never through ScraperAPI, key or not.
 """
+import errno
 import logging
 import os
+import re
+import socket
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -29,7 +32,9 @@ log = logging.getLogger(__name__)
 
 # How long a site that turned a direct read away keeps going through
 # ScraperAPI: longer than a run, shorter than the gap to the next one, so
-# every daily run tries the cheap way first again.
+# every daily run tries the cheap way first again. By the wall clock:
+# time.monotonic() stands still while the computer (or Docker's VM) sleeps, so
+# six hours by it could outlast the night.
 ROUTE_TTL_S = 6 * 3600
 _proxied: dict[str, float] = {}        # host -> when it turned us away
 _lock = threading.Lock()               # the portals may be read side by side
@@ -41,6 +46,8 @@ BLOCKED_STATUS = {403, 407, 429, 503}
 _CHALLENGE = ("captcha", "cf-chl", "just a moment...", "access denied", "_incapsula_",
               "request unsuccessful", "are you a robot")
 _CHALLENGE_MAX_BYTES = 20_000
+# This computer has no network (10050 / 10051: the same on Windows).
+_NO_NETWORK_ERRNO = {errno.ENETUNREACH, errno.ENETDOWN, 10050, 10051}
 
 # https: the key rides in the query string, and over plain http it (and every
 # URL being scraped) crosses the network in the clear.
@@ -57,7 +64,10 @@ BROWSER_HEADERS = {
         "q=0.9,image/avif,image/webp,*/*;q=0.8"
     ),
     "Accept-Language": "sk-SK,sk;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Accept-Encoding": "gzip, deflate, br",
+    # No "br": Brotli isn't installed, so requests can't unpack a Brotli
+    # answer, and a site that sends one when offered it arrives as unreadable
+    # bytes with status 200.
+    "Accept-Encoding": "gzip, deflate",
     "Connection": "keep-alive",
     "Upgrade-Insecure-Requests": "1",
     "Sec-Fetch-Dest": "document",
@@ -95,14 +105,14 @@ def is_proxied(url: str) -> bool:
         return mode == "always"
     with _lock:
         since = _proxied.get(_host(url))
-    return since is not None and time.monotonic() - since < ROUTE_TTL_S
+    return since is not None and time.time() - since < ROUTE_TTL_S
 
 
 def _remember_blocked(url: str, why: str) -> None:
     host = _host(url)
     with _lock:
-        fresh = host not in _proxied or time.monotonic() - _proxied[host] >= ROUTE_TTL_S
-        _proxied[host] = time.monotonic()
+        fresh = host not in _proxied or time.time() - _proxied[host] >= ROUTE_TTL_S
+        _proxied[host] = time.time()
     if fresh:
         log.info(f"{host} turned the direct read away ({why}): reading it through "
                  f"ScraperAPI for the rest of this run")
@@ -123,6 +133,24 @@ def blocked(resp) -> str:
     return ""
 
 
+def offline(exc: BaseException) -> bool:
+    """Whether a connection error is this computer's own: the site's name
+    could not be looked up, or there is no network. The site refused nothing,
+    and ScraperAPI could not be reached either."""
+    todo, seen = [exc], set()
+    while todo:
+        e = todo.pop()
+        if not isinstance(e, BaseException) or id(e) in seen:
+            continue
+        seen.add(id(e))
+        if isinstance(e, socket.gaierror) or type(e).__name__ == "NameResolutionError" \
+                or getattr(e, "errno", None) in _NO_NETWORK_ERRNO:
+            return True
+        # requests keeps urllib3's error in args, urllib3 the socket's in reason.
+        todo += [*e.args, getattr(e, "reason", None), e.__cause__, e.__context__]
+    return False
+
+
 def _direct(url: str, sess: requests.Session, timeout: int) -> requests.Response:
     sess.headers.update(BROWSER_HEADERS)
     return sess.get(url, timeout=timeout)
@@ -136,11 +164,32 @@ def _via_scraperapi(url: str, sess: requests.Session, timeout: int,
         + ("&render=true" if render else "")
     )
     try:
-        return sess.get(proxy_url, timeout=timeout)
+        resp = sess.get(proxy_url, timeout=timeout)
     except requests.RequestException as e:
         # requests puts the full URL — api_key included — in its error
         # text, and the pipeline logs that text to logs/scheduler.log.
         raise _redacted(e) from None
+    if isinstance(resp, requests.Response):
+        # The answer is `url`'s page: with the proxy's address left on it a
+        # caller would store the key, and resolve the page's relative links
+        # against ScraperAPI. Sa-Final-Url: where the site redirected to.
+        final = resp.headers.get("sa-final-url") or ""
+        ok = final.startswith(("https://", "http://")) and SCRAPER_API_KEY not in final \
+            and _host(final) != _host(SCRAPER_API_BASE)
+        resp.url = final if ok else url
+    return resp
+
+
+_KEYED_URL_RE = re.compile(re.escape(SCRAPER_API_BASE) + r"/?\?api_key=[^\s\"'<>]*")
+
+
+def without_key(text: str) -> str:
+    """`text` with each ScraperAPI address in it replaced by the page it was
+    asked for: for what was stored before _via_scraperapi put that right."""
+    def target(m):
+        found = re.search(r"&url=([^&]+)", m.group())
+        return unquote(found.group(1)) if found else SCRAPER_API_BASE
+    return _KEYED_URL_RE.sub(target, text or "")
 
 
 def get(url: str, session: requests.Session = None, timeout: int = 20, render: bool = False) -> requests.Response:
@@ -157,8 +206,13 @@ def get(url: str, session: requests.Session = None, timeout: int = 20, render: b
     try:
         resp = _direct(url, sess, timeout)
     except requests.ConnectionError as e:     # dropped or refused: maybe this address
+        if offline(e):
+            raise
+        # Remembered only once ScraperAPI did reach the site: if it can't
+        # either, the trouble was this computer's connection.
+        resp = _via_scraperapi(url, sess, timeout, render)
         _remember_blocked(url, type(e).__name__)
-        return _via_scraperapi(url, sess, timeout, render)
+        return resp
     why = blocked(resp)
     if not why:
         return resp
@@ -181,8 +235,7 @@ def make_session(warmup_url: str | None = None) -> requests.Session:
                 _remember_blocked(warmup_url, why)
             time.sleep(0.5)
         except Exception as e:
-            # Only cookies are lost; the real request reports its own error.
-            if isinstance(e, requests.ConnectionError) and _mode() == "fallback":
-                _remember_blocked(warmup_url, type(e).__name__)
+            # Only cookies are lost; the real request reports its own error, and
+            # get() tells a site that drops us from a computer with no network.
             log.warning(f"Warm-up request to {warmup_url} failed: {e}")
     return s

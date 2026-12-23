@@ -40,6 +40,15 @@ WORKERS = 8
 SCANS_PER_RUN = 25   # scanned ordinances sent to Claude per run (TAX_SCANS_WITH_CLAUDE=1)
 
 
+def _not_reached(problem: str | None) -> bool:
+    """Whether a stored problem is a failed download (a dropped connection, a
+    timeout, HTTP 429 or 503), which an earlier version kept as if the file
+    itself couldn't be read, and never tried again."""
+    from requests import exceptions
+    kind = getattr(exceptions, (problem or "").split(":")[0], None)
+    return isinstance(kind, type) and issubclass(kind, exceptions.RequestException)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -87,7 +96,8 @@ def _year() -> int:
 def update(progress=None, year: int | None = None, sources: Sources | None = None) -> dict:
     """Bring every Czech municipality's coefficients up to date. Returns
     {"municipalities", "with_ordinances", "ordinances", "read_now",
-     "unreadable", "changed": [(name, before, after)], "requeued"}."""
+     "unreadable", "not_reached", "changed": [(name, before, after)],
+     "requeued"}."""
     if sources is not None:
         return _update(progress, year, sources)
     src = Sources()
@@ -129,7 +139,8 @@ def _update(progress, year: int | None, src: Sources) -> dict:
     listed = src.list_ordinances()
     conn = _conn()
     try:
-        known = {r[0] for r in conn.execute("SELECT id FROM cz_ordinances")}
+        known = {r[0] for r in conn.execute("SELECT id, problem FROM cz_ordinances")
+                 if not _not_reached(r[1])}
     finally:
         conn.close()
     new = [o for o in listed if o.id not in known]
@@ -145,19 +156,27 @@ def _update(progress, year: int | None, src: Sources) -> dict:
             conn.close()
         new += [o for o in listed if o.id in scans][:SCANS_PER_RUN]
 
+    import requests
+
     def read(o):
         try:
             doc = src.text(o.id)
             if doc.problem:
                 return o, None, doc.problem
             return o, cz.parse(doc.text), ""
+        except requests.RequestException as e:       # not a fault of the file's
+            log.warning(f"Czech tax: ordinance {o.id} not reached ({type(e).__name__})")
+            return o, None, None
         except Exception as e:                       # one broken file isn't the run's
             return o, None, f"{type(e).__name__}: {e}"
 
-    done = 0
+    done = not_reached = 0
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         for f in as_completed([ex.submit(read, o) for o in new]):
             o, parsed, problem = f.result()
+            if problem is None:                      # not stored: tried again next time
+                not_reached += 1
+                continue
             conn = _conn()
             try:
                 conn.execute(
@@ -201,11 +220,17 @@ def _update(progress, year: int | None, src: Sources) -> dict:
         pops = {(r[0], r[1]): (r[2], r[3], r[4]) for r in conn.execute(
             "SELECT code, year, name, okres, population FROM cz_population")}
         by_code: dict[str, list[cz.Ordinance]] = {}
-        unreadable = []
+        unreadable, gone = [], set()
         for r in conn.execute("SELECT * FROM cz_ordinances"):
+            if _not_reached(r["problem"]):
+                continue
             if r["id"] not in valid:
-                continue                         # repealed or withdrawn since
-            if r["problem"] or not r["parsed"]:
+                # Repealed or withdrawn since: it still counts for the years
+                # before this one (see below).
+                if not r["parsed"] or not ico_code.get(r["ico"]):
+                    continue
+                gone.add(r["id"])
+            elif r["problem"] or not r["parsed"]:
                 unreadable.append(f"{r['publisher']} {r['number']}: {r['problem'] or 'unread'}")
                 continue
             code = ico_code.get(r["ico"])
@@ -214,6 +239,7 @@ def _update(progress, year: int | None, src: Sources) -> dict:
             by_code.setdefault(code, []).append(cz.Ordinance(
                 r["id"], r["number"], _d(r["published"]), _d(r["effective"]),
                 cz.Parsed.from_json(json.loads(r["parsed"])), r["title"] or ""))
+        with_ordinances = sum(any(o.id not in gone for o in os_) for os_ in by_code.values())
         before = {(r["code"], r["tax_year"]): (r["size"], r["local"])
                   for r in conn.execute("SELECT code, tax_year, size, local FROM property_tax_cz")}
         codes = {c for c, _ in pops}
@@ -224,7 +250,12 @@ def _update(progress, year: int | None, src: Sources) -> dict:
                                            or (None, None, None))
                 if name is None:
                     continue
-                c = cz.coefficients(name, population, by_code.get(code, []), y)
+                # A past year keeps the ordinances it was charged by: the
+                # collection drops one the day its repeal takes effect, so by
+                # today's list 2026 would read in January as 2027 does, and
+                # the engine see no change since TABLE_YEAR (_reading_year).
+                c = cz.coefficients(name, population, [
+                    o for o in by_code.get(code, []) if y < year or o.id not in gone], y)
                 size, local = json.dumps(c.size, sort_keys=True), json.dumps(c.local, sort_keys=True)
                 old = before.get((code, y))
                 if y == year and old and old != (size, local):
@@ -245,8 +276,9 @@ def _update(progress, year: int | None, src: Sources) -> dict:
     except Exception as e:
         log.warning(f"Czech tax: re-queueing scores failed: {e}")
     note(4, 4, "done")
-    return {"municipalities": len({c for c, _ in pops}), "with_ordinances": len(by_code),
-            "ordinances": len(listed), "read_now": len(new), "unreadable": unreadable,
+    return {"municipalities": len({c for c, _ in pops}), "with_ordinances": with_ordinances,
+            "ordinances": len(listed), "read_now": len(new) - not_reached,
+            "unreadable": unreadable, "not_reached": not_reached,
             "changed": sorted(changed), "requeued": requeued}
 
 
@@ -276,6 +308,9 @@ def summary_text(s: dict) -> str:
             f"{n}: size {a[0]:g}×local {a[1]:g} → {b[0]:g}×{b[1]:g}" for n, a, b in s["changed"][:5])
     if s["unreadable"]:
         line += f"; {len(s['unreadable'])} couldn't be read (old .doc files or scans)"
+    if s.get("not_reached"):
+        line += (f"; {s['not_reached']} couldn't be downloaded this time — the next update "
+                 f"tries them again")
     if s.get("requeued"):
         line += f". {s['requeued']} listing(s) re-scored"
     return line + "."
@@ -313,7 +348,7 @@ def unreadable() -> list[dict]:
         return [{"publisher": r["publisher"], "number": r["number"], "problem": r["problem"],
                  "url": f"{cz.SBIRKA}/detail/{r['id']}"}
                 for r in conn.execute("SELECT * FROM cz_ordinances WHERE problem IS NOT NULL "
-                                      "ORDER BY publisher")]
+                                      "ORDER BY publisher") if not _not_reached(r["problem"])]
     finally:
         conn.close()
 
