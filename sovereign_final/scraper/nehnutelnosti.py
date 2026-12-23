@@ -25,7 +25,7 @@ from database import (
 )
 from scraper.textparse import (
     area_from_page, area_from_text, is_excluded_listing, is_non_apartment, is_off_market,
-    is_other_price, is_price_on_request,
+    is_other_price, is_price_on_request, says_price_on_request,
 )
 from scraper.geo import pin_from_item, pin_from_ld, pin_from_meta
 from scraper.slovak_cases import locative_words
@@ -168,6 +168,9 @@ def _fallback_price(text: str, size_m2: float = 0.0, district: str = "") -> floa
     supplies those units' real prices instead. With one or two candidates the
     smaller is a deposit or a per-m² rate, so the sale price is the larger.
     """
+    first = _PRICE_RE.search(text or "")
+    if first and says_price_on_request(text[:first.start()]):
+        return 0.0                       # "Cena dohodou", then others' prices
     candidates = _prices_in(text, own_only=True)
     if not candidates or len(set(candidates)) >= _MULTI_PRICE_PAGE_THRESHOLD:
         return 0.0

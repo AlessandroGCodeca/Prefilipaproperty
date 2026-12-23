@@ -227,10 +227,10 @@ def scrape_bazos(max_pages: int = 5) -> int:
             r = get(url, session=session, timeout=20)
         except Exception as e:
             log.warning(f"  bazos rentals offset {offset}: {e}")
-            break
+            continue                     # one failed page is not the last one
         if r.status_code != 200:
             log.warning(f"  bazos rentals offset {offset}: HTTP {r.status_code}")
-            break
+            continue
         rows = parse_bazos_page(r.text)
         for row in rows:
             try:
@@ -239,8 +239,8 @@ def scrape_bazos(max_pages: int = 5) -> int:
             except Exception as e:
                 log.warning(f"    DB error: {e}")
         log.info(f"  bazos rentals page {p + 1}: {len(rows)} comps")
-        if not rows and p > 0:
-            break
+        if p > 0 and "/inzerat/" not in r.text:
+            break                        # no ads at all: the end of the results
         time.sleep(SCRAPE_DELAY_SEC)
     return stored
 

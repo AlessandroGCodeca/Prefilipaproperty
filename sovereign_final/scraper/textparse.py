@@ -308,7 +308,7 @@ _OFF_MARKET_RE = re.compile(
     r"^\W*" + _STATUS + r"|[|:!(\[,*]\s*" + _STATUS + r"\s*(?:[|:!)\],*]|$)"
     r"|\s[-–]\s*" + _STATUS + r"|" + _STATUS + r"\W*$"
     r"|/" + _STATUS + r"|(?<=-)" + _STATUS + r"(?=" + _SLUG_END + r")")
-_WANTED_RE = re.compile(r"(?:^\W*|/)(?:kupim|kupime|hladam|hladame|vymenim|vymenime)(?![^\W\d_])")
+_WANTED_RE = re.compile(r"(?:^\W*|/)(?:kupim|kupime|hladam|hladame|vymenim|vymenime|zamenim|zamena)(?![^\W\d_])")
 _FOR_SALE_RE = re.compile(r"(?<![^\W\d_])(?:predam|predame|predaj|na predaj)(?![^\W\d_])")
 
 
@@ -330,11 +330,11 @@ def is_off_market(*texts: str) -> bool:
 # and "2-izbový, dom po rekonštrukcii" is one.
 _ROOMS_HOUSE_RE = re.compile(
     r"(?<![\w.,])[1-9][\s\-–.]*izb[^\W\d_]*[\s\-–.]+(?:[^\W\d_]+[\s\-–.]+)?"
-    r"(?:drevostavb|radovk|usadlost|bungalov|dvojdom|dom(?:u|cek)?(?![^\W\d_]))")
+    r"(?:drevostavb|radovk|usadlost|bungalov|dvojdom|(?:dom(?:u|cek)?|vil[auy])(?![^\W\d_]))")
 _ROOMS_IN_HOUSE_RE = re.compile(r"[\s\-–.](?:v|vo|na|s|so|a|po|pri|pred|za)[\s\-–.]")
 _HOUSE_SALE_RE = re.compile(
-    r"^\W*(?:(?:na[\s\-–]+)?preda[jm][^\W\d_]*|ponuk[^\W\d_]*)[\s\-–]+"
-    r"(?:[^\W\d_]+[\s\-–]+)?(?:dom|domu|domcek[^\W\d_]*|dvojdom[^\W\d_]*|radovk[^\W\d_]*"
+    r"^\W*(?:(?:(?:na[\s\-–]+)?preda[jm][^\W\d_]*|ponuk[^\W\d_]*)[\s\-–]+){1,2}"
+    r"(?:[^\W\d_]+[\s\-–]+)?(?:dom|domu|vil[auy]|domcek[^\W\d_]*|dvojdom[^\W\d_]*|radovk[^\W\d_]*"
     r"|drevostavb[^\W\d_]*|bungalov[^\W\d_]*|usadlost[^\W\d_]*)(?![^\W\d_])"
     r"|^\W*(?:dom|radovka|drevostavba|bungalov|usadlost)\s*(?:[,;:|–-]|$)")
 _BLOCK_OF_FLATS_RE = re.compile(r"(?<![^\W\d_])bytov(?:y|eho)[\s\-–]+dom(?:u)?(?![^\W\d_])")
@@ -459,11 +459,10 @@ def _area_value(number: str) -> float:
 
 
 def _is_accessory_area(text: str, m: "re.Match[str]", value: float) -> str:
-    """"" when the area at `m` may be the flat's; "with" when the ad says the
-    flat comes with a space of that size, or it is a flat with that space
-    ("byt so záhradou 72 m2" — read as the flat's when nothing else is);
-    "other" when it can only be the garden's, terrace's or plot's
-    ("záhrada 120 m2")."""
+    """Whose the area at `m` is. Empty: it may be the flat's. "with": the size
+    of a space that comes with the flat, or of the flat that has it ("byt so
+    záhradou 72 m2" — read as the flat's when the ad states no other).
+    "other": only the garden's, terrace's or plot's ("záhrada 120 m2")."""
     before = _fold(text[max(0, m.start() - 60):m.start()])
     hit = _ACCESSORY_BEFORE_RE.search(before)
     if hit:
@@ -582,6 +581,12 @@ _PRICE_ON_REQUEST_RE = re.compile(r"\s*(?:cena\s*:?\s*)?" + PRICE_ON_REQUEST + r
 def is_price_on_request(heading: str) -> bool:
     """True when a heading's whole text says the price is on request."""
     return _PRICE_ON_REQUEST_RE.fullmatch(_fold(heading)) is not None
+
+
+def says_price_on_request(text: str) -> bool:
+    """True when `text` has a "Cena" label followed by such words."""
+    return re.search(r"(?<!\w)cena\s*:?\s*" + PRICE_ON_REQUEST + r"(?!\w)",
+                     _fold(text)) is not None
 
 
 def rooms_from_title(title: str) -> int | None:

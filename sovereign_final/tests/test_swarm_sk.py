@@ -229,6 +229,8 @@ def test_topreality_takes_no_starting_price_of_a_project():
     ("139 000 € s DPH", "Pôvodne 159 000 €", 139_000.0),
     ("139 000 € + provízia", "", 139_000.0),
     ("Byt", "Garážové státie za 18 000 €", None),
+    ("Byt", "Cena: dohodou Karta 189 000 €", None),
+    ("Byt", "Cena 139 000 € Karta: cena dohodou", 139_000.0),
     ("Byt", "Garážové státie za 18 000 €, byt 139 000 €", 139_000.0),
     ("Byt", "Pôvodná cena 159 000 €, teraz 139 000 €", 139_000.0),
     ("Byt", "Byt s garážou 139 000 €", 139_000.0),
@@ -390,6 +392,7 @@ OFF_MARKET = [
     "Podnájom 2-izbový byt",
     "4-izbová drevostavba", "4-izbová radovka, Senec", "Predám dom, 4-izbový",
     "Bytový dom na predaj", "Predaj bytového domu, 6 bytov",
+    "Ponúkame na predaj dom", "Predám vilu", "Predám 5-izbovú vilu", "Zámena: 3i za 2i",
     # Unchanged.
     "Prenájom 2-izbového bytu", "Apartmán v hoteli", "Byt v dražbe", "Hotel na predaj",
     "Prenájom bytu, vhodný pre pár",
@@ -658,3 +661,24 @@ def test_a_village_rental_is_no_comp_for_the_city():
 ])
 def test_a_rent_written_with_dots_or_a_dash(text, rent):
     assert rentals.rent_from_text(text) == rent
+
+
+def test_a_failed_page_of_bazos_rentals_does_not_end_the_comps(monkeypatch):
+    def page(n, title="Prenájom 2-izbového bytu"):
+        return "<html>" + _card_html(title, "55 m2", "650 € mesačne", "Nitra 949 01", n=n) + "</html>"
+    pages = [page(1), TimeoutError("x"), page(3, "Prenájom garáže"), page(4), "<html></html>", page(6)]
+    asked, stored = [], []
+
+    def get(url, **kw):
+        tail = url.rstrip("/").rsplit("/", 1)[-1]
+        asked.append(int(tail) // 20 if tail.isdigit() else 0)
+        got = pages[asked[-1]]
+        if isinstance(got, Exception):
+            raise got
+        return types.SimpleNamespace(status_code=200, text=got)
+    monkeypatch.setattr(rentals, "get", get)
+    monkeypatch.setattr(rentals, "make_session", lambda **kw: None)
+    monkeypatch.setattr(rentals, "time", types.SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(rentals, "upsert_rental", stored.append)
+    assert rentals.scrape_bazos(6) == 2
+    assert asked == [0, 1, 2, 3, 4]
