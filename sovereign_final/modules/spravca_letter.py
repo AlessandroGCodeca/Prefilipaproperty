@@ -21,8 +21,8 @@ def _v(value) -> str:
 
 def build_letter(l: dict, buyer: str = "", contact: str = "", today: str = "") -> str:
     """The letter for one listing row (database.get_all_active()'s shape)."""
-    from datetime import date
-    today = today or date.today().strftime("%d.%m.%Y")
+    from modules.contract_draft import local_now
+    today = today or local_now().strftime("%d.%m.%Y")
     if (l.get("market") or l.get("_market") or "sk") == "cz":
         return _cz(l, buyer, contact, today)
     return _sk(l, buyer, contact, today)

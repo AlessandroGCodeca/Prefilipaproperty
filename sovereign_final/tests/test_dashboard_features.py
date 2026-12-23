@@ -18,6 +18,14 @@ def _iso(days_ago=0, hours_ago=0):
     return (datetime.now(timezone.utc) - timedelta(days=days_ago, hours=hours_ago)).isoformat()
 
 
+def _local_days_ago(n):
+    """Noon in Bratislava, `n` calendar days ago: "n days ago" counts those,
+    and 24-hour steps from now miss one on the night the clocks change."""
+    from modules.contract_draft import LOCAL_TZ, local_now
+    day = local_now().replace(tzinfo=None, hour=12, minute=0) - timedelta(days=n)
+    return LOCAL_TZ.localize(day).astimezone(timezone.utc).isoformat()
+
+
 @pytest.fixture
 def db(monkeypatch, tmp_path):
     import database
@@ -93,7 +101,7 @@ def test_the_triage_table_exports_as_csv(db):
 ])
 def test_last_seen_label(days, cz, text):
     from dashboard.fmt import last_seen_label
-    assert last_seen_label({"last_seen_at": _iso(days, hours_ago=1)}, cz) == text
+    assert last_seen_label({"last_seen_at": _local_days_ago(days)}, cz) == text
 
 
 def test_last_seen_is_blank_without_a_date():
@@ -102,7 +110,7 @@ def test_last_seen_is_blank_without_a_date():
 
 
 def test_an_open_card_says_when_it_was_last_seen(db):
-    _add(db, "g1", last_seen_at=_iso(4, hours_ago=1))
+    _add(db, "g1", last_seen_at=_local_days_ago(4))
     md = markdown_of(_ok(run_app(open_cards=("g1",))))
     assert "First seen by this dashboard" in md and "last seen 4 days ago" in md
 

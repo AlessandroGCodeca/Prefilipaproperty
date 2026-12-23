@@ -6,6 +6,7 @@ really brought in and cost (the ledger).
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -99,7 +100,8 @@ def delete_owned_flat(flat_id: str) -> None:
 def set_ledger_month(flat_id: str, month: str, rent_received: float | None,
                      costs: float | None, vacant_days: int | None = 0, note: str = "") -> None:
     """One month's actuals ("YYYY-MM")."""
-    if len(month) != 7 or month[4] != "-":
+    # A month that doesn't exist ("2027-13") would count as recent for good.
+    if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
         raise ValueError("month must be YYYY-MM")
     conn = _db.get_conn()
     try:
