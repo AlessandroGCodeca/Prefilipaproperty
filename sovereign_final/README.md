@@ -663,7 +663,8 @@ in "-banka" / "-bank" too (Privatbanka, Volksbank, Sberbank) or SLSP / PSS /
 SZRB.
 
 **An entry the screen has no rule for no longer passes.** Part C is cut into
-its entries, and each must be one a rule names, go on with the one before it,
+its entries, and each must be one a rule names, go on with the one before it
+in the words such entries are written in,
 or say nothing ("Bez zápisu", a change of name or address, the report's
 footer); so must each note under an owner in part B ("Poznámka", "Iné údaje").
 Anything else makes the verdict ⚠ UNVERIFIED ("part C holds an entry the screen
