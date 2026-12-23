@@ -926,7 +926,7 @@ three are `.env` settings).
 > The personal health levy was previously modelled at 16%, which wrongly
 > over-favoured the s.r.o. route. Passive rental income under §6 ods. 3 of zákon
 > 595/2003 is exempt from health/social contributions; the first €500 is also
-> tax-exempt. s.r.o. deducts mortgage interest (personal §6(3) does not) but
+> tax-exempt. s.r.o. deducts mortgage interest (personal §6(3) does not by default) but
 > pays corporate **and** dividend tax. Confirm specifics with an účtovník.
 
 The tax figures live in `TAX_YEAR_RULES` in `config.py`, one table per tax

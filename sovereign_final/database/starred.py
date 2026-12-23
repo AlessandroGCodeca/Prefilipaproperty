@@ -49,11 +49,12 @@ def get_followed() -> list[dict]:
     """The flats you follow, active or not: the starred ones and the ones in
     a deal stage that isn't CLOSED or PASSED. With "stage" (or None) and
     "starred" (0/1)."""
-    from database.schema import _ensure_market_columns
+    from database.schema import _ensure_enrichment_columns, _ensure_market_columns
     conn = _db.get_conn()
     try:
         _ensure(conn)
         _ensure_market_columns(conn)        # an older database had no market column
+        _ensure_enrichment_columns(conn)    # ... nor retired_at
         staged = _db._has_table(conn, "deal_stages")
         stage_col = "d.stage" if staged else "NULL"
         join = "LEFT JOIN deal_stages d ON d.listing_id = l.id" if staged else ""
@@ -61,7 +62,7 @@ def get_followed() -> list[dict]:
                       f"({','.join('?' * len(DONE_STAGES))}))" if staged else "")
         rows = conn.execute(f"""
             SELECT l.id, l.title, l.district, l.url, l.price_eur, l.scraped_at, l.last_seen_at,
-                   l.is_active, COALESCE(l.market, 'sk') AS market, l.currency,
+                   l.retired_at, l.is_active, COALESCE(l.market, 'sk') AS market, l.currency,
                    {stage_col} AS stage, (s.listing_id IS NOT NULL) AS starred
             FROM listings l
             LEFT JOIN starred s ON s.listing_id = l.id

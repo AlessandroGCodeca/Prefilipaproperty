@@ -530,7 +530,23 @@ _ENRICHMENT_COLUMNS = {
     # When Location IQ last failed to geocode the listing (no row written):
     # get_unscored_location puts it behind every listing not yet tried.
     "location_tried_at":  "TEXT",
+    # When the listing was retired (is_active went to 0), kept by the trigger
+    # below; NULL while it is active, and on rows retired before this existed.
+    "retired_at":         "TEXT",
 }
+
+# A trigger, because a listing is retired in several places (its page says it
+# is gone, 21 days unseen, a portal's own clean-up) and each must date it.
+_RETIRED_AT_TRIGGER = """
+    CREATE TRIGGER IF NOT EXISTS listings_retired_at
+    AFTER UPDATE OF is_active ON listings
+    WHEN COALESCE(OLD.is_active, 1) != COALESCE(NEW.is_active, 1)
+    BEGIN
+        UPDATE listings SET retired_at = CASE WHEN NEW.is_active = 0
+            THEN strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now') END
+        WHERE id = NEW.id;
+    END
+"""
 
 
 def _ensure_enrichment_columns(conn):
@@ -539,6 +555,7 @@ def _ensure_enrichment_columns(conn):
     for name, sqltype in _ENRICHMENT_COLUMNS.items():
         if name not in cols:
             add_column(conn, "listings", name, sqltype)
+    conn.execute(_RETIRED_AT_TRIGGER)
     conn.commit()
 
 

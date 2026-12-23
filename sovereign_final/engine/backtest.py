@@ -309,7 +309,7 @@ def gone_followed(within_days: int | None = None, retired_only: bool = False) ->
     read a set number of result pages, so a flat further down a portal's
     results can go unseen for days and still be for sale. retired_only:
     leave those out (the Telegram notice does). within_days: only the ones
-    last seen that recently."""
+    retired, or if not retired last seen, that recently."""
     rows = _db.get_followed()
     if not rows:
         return []
@@ -327,7 +327,10 @@ def gone_followed(within_days: int | None = None, retired_only: bool = False) ->
         retired = not r.get("is_active")
         if retired_only and not retired:
             continue
-        if within_days is not None and newest and (newest - last).days > within_days:
+        # 21 days unseen came before most retirements: counted from the last
+        # sighting, a retired flat was shown for the nine days left of 30.
+        left = (_parse(r.get("retired_at")) if retired else None) or last
+        if within_days is not None and newest and (newest - left).days > within_days:
             continue
         out.append({**r, "_last_seen": last, "_retired": retired,
                     "_unseen_days": (round((newest - last).total_seconds() / 86400)
