@@ -67,7 +67,7 @@ def render(v) -> None:
                 backtest.add_sold_price(market, district, size, price, when, source=source)
                 st.rerun()
             except ValueError as e:
-                st.warning(str(e).capitalize() + ".")
+                st.warning(str(e)[:1].upper() + str(e)[1:] + ".")
     n = len(backtest.sold_prices())
     if n:
         st.caption(f"{n} sold price(s) on record.")
