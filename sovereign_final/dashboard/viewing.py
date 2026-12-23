@@ -121,9 +121,14 @@ def render(l: dict, demo: bool, cz: bool) -> None:
                              accept_multiple_files=True, key=f"vw_photos_{lid}", disabled=demo)
     if shots and st.button("ULOŽIT FOTKY" if cz else "SAVE THE PHOTOS", key=f"vw_save_ph_{lid}"):
         kept = 0
+        # The files stay in the uploader: a second press skips those stored.
+        stored = st.session_state.setdefault(f"vw_stored_{lid}", set())
         for f in shots:
+            if f.file_id in stored:
+                continue
             try:
                 add_deal_file(lid, "Photo", f"viewing-{f.name}", f.getvalue(), f.type)
+                stored.add(f.file_id)
                 kept += 1
             except ValueError as e:
                 st.warning(f"{f.name}: {e}")

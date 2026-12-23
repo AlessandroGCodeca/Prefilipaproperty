@@ -108,10 +108,25 @@ def read_now(url: str) -> str:
     from dashboard.listing_cache import clear_listing_cache
     from database import upsert_listing
     from modules.cashflow_runner import run_scoring
-    upsert_listing(listing)
-    run_scoring()
+    from modules.pipeline_state import PipelineBusy, PipelineLock
+    title = listing.get("title") or "the flat"
+    try:
+        upsert_listing(listing)
+    except Exception as e:
+        return f"Read from {name}, but it couldn't be stored ({type(e).__name__})."
+    # Under the pipeline's lock, like every other scoring: beside the morning
+    # run or a button's job, both would score the same flats.
+    try:
+        with PipelineLock("dashboard: READ IT NOW"):
+            run_scoring()
+        said = f"Read from {name} and scored: {title}."
+    except PipelineBusy as e:
+        said = (f"Read from {name}: {title}. Not scored yet, because {e}; press CASHFLOW "
+                "SCORE when it's done.")
+    except Exception as e:
+        said = f"Read from {name}: {title}. It couldn't be scored ({type(e).__name__})."
     clear_listing_cache()
-    return f"Read from {name} and scored: {listing.get('title') or 'the flat'}."
+    return said
 
 
 def _read_clicked(url: str) -> None:
