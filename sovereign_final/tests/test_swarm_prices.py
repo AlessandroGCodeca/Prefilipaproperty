@@ -165,3 +165,54 @@ def test_the_dashboard_shows_the_starred_copy(full_db, monkeypatch):
     at = AppTest.from_file(smoke.APP, default_timeout=60).run()
     assert not at.exception
     assert [r["id"] for r in seen[-1]] == ["star"]
+
+
+# ── Slovak villages and the towns inside their names ─────────────────────────
+@pytest.mark.parametrize("district,kraj", [
+    ("Borský Svätý Jur", "TT"), ("Slovenské Nové Mesto", "KE"), ("Slanské Nové Mesto", "KE"),
+    ("Trnavá Hora", "BB"), ("Martinček", "ZA"), ("Trnava pri Laborci", "KE"),
+    ("Modra nad Cirochou", "PO"), ("Mníšek nad Popradom", "PO")])
+def test_a_village_is_not_the_town_its_name_contains(district, kraj):
+    assert rp.median_source(district)[0] == rp.REGIONAL_MEDIAN_PRICE_PER_M2[kraj]
+    assert match_rent_key(district) == rp.KRAJ_NAMES[kraj].lower()
+
+
+@pytest.mark.parametrize("district,key", [
+    ("Trnava", "trnava"), ("Trnava - Prednádražie", "trnava"), ("Svätý Jur", "bratislavský kraj"),
+    ("Bánovce nad Bebravou", "bánovce"), ("Nové Mesto nad Váhom", "nové mesto nad váhom"),
+    ("Nové Mesto, Bratislava", "nové mesto"), ("Turčianske Jaseno", "turčianske"),
+    ("Zvolenská Slatina", "zvolenská"), ("Trnavá Hora, Trnava", "trnava"),
+    ("Žiar", "žiar nad hronom"), ("Martin - Priekopa", "martin")])
+def test_the_towns_themselves_keep_their_rent(district, key):
+    assert match_rent_key(district) == key
+
+
+@pytest.mark.parametrize("district,okres", [
+    ("Šaštín-Stráže", "Senica"), ("Hodruša-Hámre", "Žarnovica"), ("Cabaj-Čápor", "Nitra"),
+    ("Výčapy-Opatovce", "Nitra"), ("Chocholná-Velčice", "Trenčín"),
+    ("Nedožery-Brezany", "Prievidza"), ("Šaštín - Stráže", "Senica")])
+def test_a_name_with_a_hyphen_finds_its_okres(district, okres):
+    found = rp.municipality_okres(district)
+    assert found and found[0] == okres
+    assert rp.median_source(district)[0] == rp.REGIONAL_MEDIAN_PRICE_PER_M2[found[1]]
+
+
+def test_names_that_differ_only_in_diacritics_are_told_apart():
+    assert rp.municipality_okres("Lazany")[0] == "Prievidza"
+    assert rp.municipality_okres("Lažany")[0] == "Prešov"
+    # Without diacritics it could be Sklabiná (Veľký Krtíš) or Sklabiňa (Martin).
+    assert rp.municipality_okres("Sklabina") is None
+
+
+@pytest.mark.parametrize("district", [
+    "Košice - okolie", "Košice – okolie", "Valaliky, okres Košice - okolie", "Košice-okolie",
+    "kosice okolie"])
+def test_kosice_okolie_is_not_the_city(district):
+    assert match_rent_key(district) == "košice-okolie"
+
+
+def test_a_detail_page_does_not_put_nove_mesto_villages_in_bratislava():
+    from scraper.nehnutelnosti import _detail_district
+    assert _detail_district("Slovenské Nové Mesto") == "Slovenské Nové Mesto"
+    assert _detail_district("Slanské Nové Mesto") == "Slanské Nové Mesto"
+    assert _detail_district("Nové Mesto, Bratislava") == "Nové Mesto, Bratislava"

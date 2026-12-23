@@ -31,6 +31,7 @@ A Czech listing is looked up in engine/regional_prices_cz (Kč/m²), with the
 same floor and ceiling ratios and the Czech blank-district bounds.
 """
 
+import functools
 import json
 import logging
 import os
@@ -365,7 +366,9 @@ _MAX_NAME_WORDS = 6
 
 def _municipality_index() -> dict:
     """{"okres_kraj": {folded okres: kraj}, "names": {folded name: [folded
-    okres, …]}, "okres_label": {folded okres: okres}} — read once."""
+    okres, …]}, "exact": the same by the name with its diacritics,
+    "okres_label": {folded okres: okres}} — read once. A hyphen in a name is
+    a space here ("Šaštín-Stráže"), as in the text it is looked up in."""
     global _MUNIS
     if _MUNIS is None:
         try:
@@ -375,13 +378,57 @@ def _municipality_index() -> dict:
             log.warning(f"Slovak municipality list not read ({e}): villages get no kraj")
             data = {"okres_kraj": {}, "municipalities": {}}
         okres_kraj = {_fold(o): k for k, names in data["okres_kraj"].items() for o in names}
+        names: dict[str, list[str]] = {}
+        exact: dict[str, list[str]] = {}
+        for name, oks in data["municipalities"].items():
+            spelled = name.lower().replace("-", " ")
+            # Lazany and Lažany fold to one name: both okresy, so it is
+            # shared, not whichever was read last.
+            for table, key in ((names, _fold(spelled)), (exact, spelled)):
+                known = table.setdefault(key, [])
+                known.extend(o for o in map(_fold, oks) if o not in known)
         _MUNIS = {
             "okres_kraj": okres_kraj,
             "okres_label": {_fold(o): o for names in data["okres_kraj"].values() for o in names},
-            "names": {_fold(n): [_fold(o) for o in oks]
-                      for n, oks in data["municipalities"].items()},
+            "names": names, "exact": exact,
         }
     return _MUNIS
+
+
+@functools.lru_cache(maxsize=8192)
+def _municipality_names(district: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """((folded name, its folded okresy), …): the longest municipality name
+    starting at each word of a district string. A name never runs over a
+    comma; one written with its diacritics is that municipality alone."""
+    idx = _municipality_index()
+    out = []
+    for part in re.split(r"[^\w\s.\-–]", unicodedata.normalize("NFC", district or "").lower()):
+        words = re.findall(r"[\w.]+", part)
+        for i in range(len(words)):
+            for n in range(min(_MAX_NAME_WORDS, len(words) - i), 0, -1):
+                spelled = " ".join(words[i:i + n])
+                folded = _fold(spelled)
+                if folded in idx["names"]:
+                    out.append((folded, tuple(idx["exact"].get(spelled)
+                                              or idx["names"][folded])))
+                    break
+    return tuple(out)
+
+
+def in_longer_name(place: str, district: str) -> bool:
+    """True when `place` stands in the district string only as part of a
+    longer municipality name: "Svätý Jur" in "Borský Svätý Jur", "Trnava" in
+    "Trnavá Hora". An okres town's own full name ("Bánovce nad Bebravou")
+    is that town."""
+    words = _fold(place)
+    whole = re.compile(rf"(?<!\w){re.escape(words)}(?!\w)")
+    rest = " ".join(re.findall(r"[\w.]+", _fold(district)))
+    found = False
+    for name, okresy in _municipality_names(district):
+        if name != words and name not in okresy and whole.search(name):
+            found = True
+            rest = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", " ", rest)
+    return found and not whole.search(rest)
 
 
 def municipality_okres(district: str) -> tuple[str, str] | None:
@@ -391,21 +438,12 @@ def municipality_okres(district: str) -> tuple[str, str] | None:
     all of them lie in one kraj (then the okres is the first). None when it
     names none."""
     idx = _municipality_index()
-    if not district or not idx["names"]:
+    names = _municipality_names(district or "")
+    if not names:
         return None
-    folded = _fold(district)
-    words = re.findall(r"[\w.]+", folded.replace("-", " "))
-    best = None
-    for i in range(len(words)):
-        for n in range(min(_MAX_NAME_WORDS, len(words) - i), 0, -1):
-            name = " ".join(words[i:i + n])
-            if name in idx["names"] and (best is None or len(name) > len(best)):
-                best = name
-                break
-    if best is None:
-        return None
-    okresy = idx["names"][best]
+    _, okresy = max(names, key=lambda n: len(n[0]))
     if len(okresy) > 1:
+        folded = _fold(district)
         named = [o for o in okresy if re.search(rf"(?<!\w){re.escape(o)}(?!\w)", folded)]
         if len(named) == 1:
             okresy = named
@@ -483,7 +521,7 @@ def kraj_for_district(district: str, market: str = "sk") -> str | None:
         return "KE"
     key = district.lower()
     for needle in _DISTRICT_KEYS_BY_LENGTH:
-        if _has_place(needle, key):
+        if _has_place(needle, key) and not in_longer_name(needle, key):
             return _DISTRICT_TO_KRAJ[needle]
     found = municipality_okres(district)
     return found[1] if found else None
@@ -511,7 +549,8 @@ def median_source(district: str, market: str = "sk") -> tuple[float | None, str]
         for needle in _BA_DISTRICT_KEYS_BY_LENGTH:
             # With "Bratislava" named, as before; without, a whole word only.
             if (needle in key if ba else
-                    needle not in _GENERIC_BA_PARTS and _has_place(needle, key)):
+                    needle not in _GENERIC_BA_PARTS and _has_place(needle, key)
+                    and not in_longer_name(needle, key)):
                 return (BA_DISTRICT_MEDIAN_PRICE_PER_M2[needle],
                         f"{_title(needle)}, Bratislava")
         for needle in _BA_PART_NO_MEDIAN_BY_LENGTH:
@@ -532,7 +571,7 @@ def median_source(district: str, market: str = "sk") -> tuple[float | None, str]
             return BA_OKRES_MEDIAN_PRICE_PER_M2[okres], label
 
     for needle in _OKRES_TOWN_KEYS_BY_LENGTH:
-        if _has_place(needle, key, _CITY_TAIL):
+        if _has_place(needle, key, _CITY_TAIL) and not in_longer_name(needle, key):
             town = OKRES_TOWN_FOR[needle]
             return (CITY_MEDIAN_PRICE_PER_M2[town],
                     f"{_title(town)} (okres town — no median for {_title(needle)})")
@@ -543,7 +582,7 @@ def median_source(district: str, market: str = "sk") -> tuple[float | None, str]
                 f"Košice ({KE_PART_NAMES[part[0]]}, Košice {part[1]})")
 
     for needle in _CITY_KEYS_BY_LENGTH:
-        if _has_place(needle, key, _CITY_TAIL):
+        if _has_place(needle, key, _CITY_TAIL) and not in_longer_name(needle, key):
             where = ("Bratislava city-wide (no city part or okres named)"
                      if needle == "bratislava" else _title(needle))
             return CITY_MEDIAN_PRICE_PER_M2[needle], where
