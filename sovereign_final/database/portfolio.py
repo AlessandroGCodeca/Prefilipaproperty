@@ -6,8 +6,9 @@ really brought in and cost (the ledger).
 
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import database as _db
 
@@ -20,6 +21,29 @@ FLAT_FIELDS = (
 _REAL = {"size_m2", "price", "buying_costs", "loan_principal", "loan_rate", "reset_rate",
          "rent_monthly", "hoa_monthly", "other_costs_monthly", "value_estimate"}
 _INT = {"rooms", "loan_years", "fixation_years"}
+_DATES = {"bought_on": "the purchase date", "loan_start": "the first payment's date"}
+
+
+def tidy_date(text) -> str | None:
+    """A typed date as "YYYY-MM-DD" (or "YYYY-MM" without a day): takes
+    2024-03-15, 2024-03 and the Slovak and Czech 15.3.2024 and 3.2024. None
+    when it is none of those, or no such day exists."""
+    t = re.sub(r"\s+", "", str(text or ""))
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})(?:-(\d{1,2}))?", t)
+    if m:
+        y, mo, d = m.groups()
+    else:
+        m = re.fullmatch(r"(?:(\d{1,2})\.)?(\d{1,2})\.(\d{4})", t)
+        if not m:
+            return None
+        d, mo, y = m.groups()
+    try:
+        day = date(int(y), int(mo), int(d or 1))
+    except ValueError:
+        return None
+    if not 1900 <= day.year <= 2100:
+        return None
+    return day.isoformat() if d else day.isoformat()[:7]
 
 
 def _ensure(conn) -> None:
@@ -46,6 +70,11 @@ def _typed(values: dict) -> dict:
             out[k] = float(v)
         elif k in _INT:
             out[k] = int(float(v))
+        elif k in _DATES:
+            out[k] = tidy_date(v)
+            if out[k] is None and str(v).strip():
+                raise ValueError(f"{_DATES[k]} “{str(v).strip()[:40]}” can't be read: "
+                                 f"write it as 2024-03-15 or 15.3.2024")
         else:
             out[k] = str(v).strip()[:300]
     out["market"] = out["market"] if out["market"] in ("sk", "cz") else "sk"
@@ -58,6 +87,10 @@ def save_owned_flat(values: dict, flat_id: str | None = None) -> str:
     if not (values.get("name") or "").strip():
         raise ValueError("a flat needs a name")
     data = _typed(values)
+    # Without its term there is no payment and no balance to work out: the
+    # flat would look paid off.
+    if data["loan_principal"] and not data["loan_years"]:
+        raise ValueError("a loan needs its term in years")
     conn = _db.get_conn()
     try:
         _ensure(conn)
@@ -79,10 +112,15 @@ def get_owned_flats() -> list[dict]:
     conn = _db.get_conn()
     try:
         _ensure(conn)
-        rows = conn.execute("SELECT * FROM owned_flats ORDER BY bought_on, name").fetchall()
+        rows = [dict(r) for r in conn.execute("SELECT * FROM owned_flats")]
     finally:
         conn.close()
-    return [dict(r) for r in rows]
+    # Dates used to be stored as typed ("15.03.2024"): read them the way they
+    # are saved now. One that can't be read stays as it is, to be corrected.
+    for r in rows:
+        for k in _DATES:
+            r[k] = tidy_date(r[k]) or r[k]
+    return sorted(rows, key=lambda r: (r["bought_on"] or "", r["name"] or ""))
 
 
 def delete_owned_flat(flat_id: str) -> None:
