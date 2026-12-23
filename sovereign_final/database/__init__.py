@@ -79,7 +79,8 @@ from database.enrichment import (
 from database.scores import (
     clear_cashflow_scores, _drop_cashflow_score, _drop_location_score,
     requeue_scores_without_benchmark, requeue_scores_with_stale_class,
-    requeue_scores_with_stale_property_tax, requeue_scores_from_older_model,
+    requeue_scores_with_stale_property_tax, requeue_scores_with_stale_rent,
+    requeue_scores_from_older_model,
     upsert_cashflow, upsert_location, get_location_rows_missing_risk,
     update_location_risk, rescore_unknown_risk_locations, get_unscored_cashflow,
     get_unscored_location,
@@ -187,6 +188,7 @@ __all__ = [
     "requeue_scores_without_benchmark",
     "requeue_scores_with_stale_class",
     "requeue_scores_with_stale_property_tax",
+    "requeue_scores_with_stale_rent",
     "requeue_scores_from_older_model",
     "upsert_cashflow",
     "upsert_location",

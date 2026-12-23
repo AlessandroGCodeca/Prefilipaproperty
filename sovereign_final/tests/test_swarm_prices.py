@@ -216,3 +216,144 @@ def test_a_detail_page_does_not_put_nove_mesto_villages_in_bratislava():
     assert _detail_district("Slovenské Nové Mesto") == "Slovenské Nové Mesto"
     assert _detail_district("Slanské Nové Mesto") == "Slanské Nové Mesto"
     assert _detail_district("Nové Mesto, Bratislava") == "Nové Mesto, Bratislava"
+
+
+# ── A score follows its rent ──────────────────────────────────────────────────
+def _score(lid):
+    import database
+    conn = database.get_conn()
+    try:
+        r = conn.execute("SELECT estimated_rent_eur, rent_key FROM cashflow_scores "
+                         "WHERE listing_id = ?", (lid,)).fetchone()
+    finally:
+        conn.close()
+    return dict(r) if r else None
+
+
+def _rentals(n, rate, *, district="Žilina", rooms=2, market="sk", tag="r"):
+    import database
+    from engine.rent_comps import rebuild_rent_comps
+    from engine.rent_comps_cz import rebuild_rent_comps as rebuild_cz
+    for i in range(n):
+        database.upsert_rental({
+            "id": f"{tag}{i}", "source": "t", "url": f"https://x/{tag}/{i}", "title": "byt",
+            "rent_eur": rate * 50.0, "size_m2": 50.0, "rooms": rooms, "district": district,
+            "rent_key": match_rent_key(district, market=market), "energies_included": 0,
+            "furnished": "unfurnished", "scraped_at": _iso(), "last_seen_at": _iso(),
+            "market": market, "currency": "CZK" if market == "cz" else "EUR"})
+    (rebuild_cz if market == "cz" else rebuild_rent_comps)()
+
+
+@pytest.mark.parametrize("market,district,rate,price", [
+    ("sk", "Žilina", 10.0, 100_000.0), ("cz", "Kladno", 300.0, 3_500_000.0)])
+def test_a_rent_that_drifts_slowly_reaches_a_scored_listing(full_db, market, district, rate,
+                                                            price):
+    import database
+    from engine.financial import get_rent_estimate
+    from engine.rent_comps import load_live_rates
+    from modules.cashflow_runner import run_scoring
+    _rentals(20, rate, district=district, market=market)
+    database.upsert_listing(make_listing("a", district=district, address_raw=district,
+                                         market=market, price_eur=price))
+    run_scoring(market=market)
+    before = _score("a")["estimated_rent_eur"]
+    for step in range(1, 9):                       # each under the 2 % threshold
+        _rentals(20, rate * 1.015 ** step, district=district, market=market)
+        run_scoring(market=market)
+    now = get_rent_estimate(district, 55.0, rooms=2, market=market,
+                            rates=load_live_rates(market=market))
+    assert now > before * 1.05
+    assert _score("a")["estimated_rent_eur"] == pytest.approx(now, rel=0.02)
+
+
+def test_a_flat_types_first_own_rate_reaches_a_scored_listing(full_db):
+    import database
+    from engine.financial import get_rent_estimate
+    from engine.rent_comps import load_live_rates
+    from modules.cashflow_runner import run_scoring
+    from config import RENT_COMP_ASKING_HAIRCUT as cut, RENT_COMP_PRIOR_WEIGHT as k
+    # Two-room flats at 13: the district's live rate, × 1.15 for one room.
+    _rentals(60, 13.0, tag="two")
+    database.upsert_listing(make_listing("a", rooms=1, size_m2=35.0))
+    run_scoring()
+    # Six one-room comps whose blended rate is the plain baseline, 10: "the
+    # same" as the rate the rebuild took for the one before.
+    ask = (10.0 * (6 + k) - k * 11.5) / (6 * cut)
+    _rentals(6, ask, rooms=1, tag="one")
+    assert load_live_rates()["žilina#r1"] == pytest.approx(10.0, rel=0.02)
+    run_scoring()
+    now = get_rent_estimate("Žilina", 35.0, rooms=1, rates=load_live_rates())
+    assert _score("a")["estimated_rent_eur"] == pytest.approx(now, rel=0.02)
+
+
+def test_scoring_twice_does_not_redo_a_current_score(full_db):
+    import database
+    from modules.cashflow_runner import run_scoring
+    _rentals(20, 10.0)
+    database.upsert_listing(make_listing("a", has_parking=1))
+    assert run_scoring() == 1 and run_scoring() == 0
+
+
+@pytest.mark.parametrize("old,new,key", [
+    ("Košice", "Košice I", "košice i"), ("Levice", "Komárno", "komárno")])
+def test_a_corrected_district_is_scored_again(full_db, old, new, key):
+    import database
+    from engine.financial import get_rent_estimate
+    from modules.cashflow_runner import run_scoring
+    database.upsert_listing(make_listing("a", district=old, address_raw=old))
+    run_scoring()
+    database.upsert_listing(make_listing("a", district=new, address_raw=new))
+    assert _score("a") is None                     # dropped when it was saved
+    run_scoring()
+    assert _score("a") == {"estimated_rent_eur": get_rent_estimate(new, 55.0, rooms=2),
+                           "rent_key": key}
+    # The same place written another way keeps its score.
+    database.upsert_listing(make_listing("a", district=new.upper(), address_raw=new))
+    assert _score("a") is not None
+
+
+def test_a_score_already_stored_with_another_places_rent_is_redone(full_db):
+    import database
+    from modules.cashflow_runner import run_scoring
+    database.upsert_listing(make_listing("a", district="Košice", address_raw="Košice"))
+    run_scoring()
+    conn = database.get_conn()
+    conn.execute("UPDATE listings SET district = 'Košice I'")
+    conn.commit()
+    conn.close()
+    run_scoring()
+    assert _score("a")["rent_key"] == "košice i"
+
+
+# ── Flats abroad ──────────────────────────────────────────────────────────────
+def test_only_a_country_named_as_its_own_part_is_abroad():
+    assert rp.place_abroad("Nesebar, Bulharsko") and rp.place_abroad("", "Hurghada (Egypt)")
+    assert rp.place_abroad("Španielsko") and rp.place_abroad("Alicante - Španělsko")
+    for home in ("Černá Hora", "Rakúsy", "Polská 4, Praha 2", "Žilina", "", None):
+        assert not rp.place_abroad(home)
+
+
+def test_a_flat_abroad_is_neither_scored_nor_waiting(full_db):
+    import database
+    from modules.cashflow_runner import run_scoring, waiting_for_rent
+    database.upsert_listing(make_listing("bg", market="cz", currency="CZK", price_eur=2e6,
+                                         district="Bulharsko", address_raw="Nesebar, Bulharsko"))
+    database.upsert_listing(make_listing("nv", market="cz", currency="CZK", price_eur=2e6,
+                                         district="Nová Ves", address_raw="Nová Ves"))
+    database.upsert_listing(make_listing("es", district="Alicante",
+                                         address_raw="Alicante, Španielsko"))
+    assert waiting_for_rent("cz") == {"nová ves": 1}
+    assert run_scoring() == 0
+    assert _score("es") is None                    # not at Slovakia's default rent
+
+
+def test_a_score_a_flat_abroad_already_has_is_dropped(full_db):
+    import database
+    from modules.cashflow_runner import run_scoring
+    database.upsert_listing(make_listing("es", district="Alicante", address_raw="Alicante"))
+    assert run_scoring() == 1
+    conn = database.get_conn()
+    conn.execute("UPDATE listings SET address_raw = 'Alicante, Španielsko'")
+    conn.commit()
+    conn.close()
+    assert run_scoring() == 0 and _score("es") is None

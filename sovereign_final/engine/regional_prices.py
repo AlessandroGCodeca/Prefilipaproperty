@@ -527,6 +527,25 @@ def kraj_for_district(district: str, market: str = "sk") -> str | None:
     return found[1] if found else None
 
 
+# A flat abroad on a Slovak or Czech portal: neither market's rents, taxes or
+# medians say anything about it. Folded, and only as a whole part of the
+# address, so no village or street is taken for a country (Černá Hora is a
+# town in okres Blansko and is left out).
+_ABROAD = {
+    "albansko", "bulharsko", "chorvatsko", "cyprus", "dominikanska republika", "egypt",
+    "francie", "francuzsko", "gruzie", "gruzinsko", "italie", "kypr", "madarsko", "nemecko",
+    "polsko", "portugalsko", "rakousko", "rakusko", "recko", "grecko", "severni kypr",
+    "severny cyprus", "slovinsko", "spanelsko", "spanielsko", "spojene arabske emiraty",
+    "srbsko", "svycarsko", "svajciarsko", "taliansko", "thajsko", "turecko",
+}
+
+
+def place_abroad(*places: str) -> bool:
+    """True when a district or an address names a foreign country."""
+    return any(_fold(part).strip() in _ABROAD for place in places
+               for part in re.split(r"[,()]|\s[-–]\s", place or ""))
+
+
 def median_source(district: str, market: str = "sk") -> tuple[float | None, str]:
     """(per-m² sale-price median for the listing's region, what it is the
     median of). (None, "") when the district resolves to nothing.
