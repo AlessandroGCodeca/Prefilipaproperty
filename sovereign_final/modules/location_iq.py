@@ -32,6 +32,8 @@ from config import (
 from database import (
     get_unscored_location, upsert_location, init_db,
     get_location_rows_missing_risk, update_location_risk, mark_location_tried,
+    mark_risk_tried, forget_unanswered_places, get_geocodes_to_recheck,
+    mark_geocode_checked, has_house_number,
 )
 from modules import risk_data
 
@@ -51,29 +53,78 @@ AMENITY_TYPES = {
     "school_count":   ("school", "primary_school", "secondary_school"),
 }
 
+PLACE_COUNTS = tuple(AMENITY_TYPES)
+
 
 class PlacesUnavailable(Exception):
-    """Google refused the request (the API not enabled, no billing, a bad key)."""
+    """Google gave no answer: it refused the request (the API not enabled, no
+    billing, a bad key), or it is out of quota, failing or unreachable."""
+
+
+# A Google API that refuses this key refuses every flat alike: it is said once
+# and not asked again for this long (or until the next run of a step). So is
+# Places after PLACES_FAILS_MAX requests in a row without an answer.
+GOOGLE_REFUSED_S = 6 * 60 * 60
+PLACES_FAILS_MAX = 3
+_google_off_until: dict[str, float] = {}
+_places_fails = 0
+
+
+def _google_off(api: str) -> bool:
+    return time.monotonic() < _google_off_until.get(api, 0.0)
+
+
+def _start_run() -> None:
+    """Forget the refusals and pauses of the run before."""
+    global _places_fails
+    _places_fails = 0
+    _google_off_until.clear()
+    risk_data.reset_osm_pause()
+
+
+def _places_failed(why: str, refused: bool) -> PlacesUnavailable:
+    global _places_fails
+    _places_fails += 1
+    if refused or _places_fails >= PLACES_FAILS_MAX:
+        _google_off_until["places"] = time.monotonic() + GOOGLE_REFUSED_S
+        log.warning(f"    Google Places (New) {'refused' if refused else 'keeps failing'} "
+                    f"({why}) — OpenStreetMap instead for the rest of this run")
+    else:
+        log.warning(f"    Google Places (New): no answer ({why}) — OpenStreetMap instead")
+    return PlacesUnavailable(why)
 
 
 def _places_nearby(lat: float, lng: float, radius: float, types) -> list[tuple[float, float]]:
-    """The points of up to 20 places of `types` within `radius` metres
-    (Places API (New) searchNearby). Raises PlacesUnavailable on a refusal."""
-    r = requests.post(PLACES_URL, json={
-        "includedTypes": list(types), "maxResultCount": 20,
-        "locationRestriction": {"circle": {"center": {"latitude": lat, "longitude": lng},
-                                           "radius": float(radius)}},
-    }, headers={"X-Goog-Api-Key": GOOGLE_API_KEY, "X-Goog-FieldMask": PLACES_FIELDS},
-        timeout=10)
-    if getattr(r, "status_code", 200) in (400, 401, 403):
-        msg = ""
+    """The points of the 20 nearest places of `types` within `radius` metres
+    (Places API (New) searchNearby). Raises PlacesUnavailable for anything but
+    an answer: an error taken for an empty list would say "no shops here"."""
+    global _places_fails
+    if _google_off("places"):
+        raise PlacesUnavailable("not asked again in this run")
+    try:
+        # Without rankPreference the 20 are the most popular ones, and a city
+        # has more stops than that within 2 km: the one at the door was missed.
+        r = requests.post(PLACES_URL, json={
+            "includedTypes": list(types), "maxResultCount": 20, "rankPreference": "DISTANCE",
+            "locationRestriction": {"circle": {"center": {"latitude": lat, "longitude": lng},
+                                               "radius": float(radius)}},
+        }, headers={"X-Goog-Api-Key": GOOGLE_API_KEY, "X-Goog-FieldMask": PLACES_FIELDS},
+            timeout=10)
+        status = getattr(r, "status_code", 200)
         try:
-            msg = (r.json().get("error") or {}).get("message", "")
-        except Exception:
-            pass
-        raise PlacesUnavailable(f"HTTP {r.status_code} {msg[:120]}")
+            body = r.json() or {}
+        except ValueError:
+            if status == 200:
+                raise
+            body = {}
+    except Exception as e:
+        raise _places_failed(type(e).__name__, refused=False) from None
+    if status != 200:
+        msg = str((body.get("error") or {}).get("message", "")) if isinstance(body, dict) else ""
+        raise _places_failed(f"HTTP {status} {msg[:120]}".strip(), refused=status in (400, 401, 403))
+    _places_fails = 0
     out = []
-    for p in (r.json() or {}).get("places", []) or []:
+    for p in body.get("places", []) or []:
         try:
             loc = p["location"]
             out.append((float(loc["latitude"]), float(loc["longitude"])))
@@ -82,29 +133,59 @@ def _places_nearby(lat: float, lng: float, radius: float, types) -> list[tuple[f
     return out
 
 
+# (lat, lng, facts or None) of the point run_location_scoring has just asked
+# OpenStreetMap about, so that one flat is one query — and one miss.
+_osm_known: tuple | None = None
+
+
 def _osm_counts(lat: float, lng: float) -> dict | None:
+    """OpenStreetMap's transit and shops at a point; None when it didn't answer."""
+    if _osm_known and _osm_known[:2] == (lat, lng):
+        return _osm_known[2]
     elements = risk_data.fetch_osm(lat, lng)
-    return risk_data.classify_osm(elements, lat, lng) if elements else None
+    return None if elements is None else risk_data.classify_osm(elements, lat, lng)
 
 
 # ── Geocoding ─────────────────────────────────────────────────────────────────
+# What Google answers for an address it can't place in the country: the country
+# (or a whole region) itself, whose centre is no flat's location.
+_TOO_WIDE = {"country", "administrative_area_level_1"}
+
+
 def _geocode_google(address: str, market: str) -> tuple[float | None, float | None, str]:
     import markets
+    from modules.redact import redact
+    from scraper.geo import as_pin
+    if _google_off("geocoding"):
+        return None, None, ""
+    country = markets.get(market)
     try:
         r = requests.get(GEOCODE_URL, params={
-            "address": address + ", " + markets.get(market).name,
+            "address": address + ", " + country.name,
             "key": GOOGLE_API_KEY,
-            **({} if market == "sk" else {"region": markets.get(market).country_code}),
+            "components": f"country:{country.country_code.upper()}",
+            **({} if market == "sk" else {"region": country.country_code}),
         }, timeout=10)
         data = r.json()
-        if data.get("results"):
-            top = data["results"][0]
+        status = data.get("status") or "OK"
+        if status in ("REQUEST_DENIED", "OVER_DAILY_LIMIT"):
+            _google_off_until["geocoding"] = time.monotonic() + GOOGLE_REFUSED_S
+            log.warning(f"    Google geocoding refused ({status} "
+                        f"{redact(str(data.get('error_message') or ''))[:160]}) — "
+                        "the other geocoders only for the rest of this run")
+        elif status not in ("OK", "ZERO_RESULTS"):
+            log.warning(f"    Google geocoding: {status}")
+            if status in ("OVER_QUERY_LIMIT", "UNKNOWN_ERROR"):
+                risk_data.note_geocoder_silent()
+        for top in data.get("results") or []:
             loc = top["geometry"]["location"]
-            return loc["lat"], loc["lng"], risk_data.google_precision(top)
+            if (not _TOO_WIDE & set(top.get("types") or [])
+                    and as_pin(loc["lat"], loc["lng"], market)):
+                return loc["lat"], loc["lng"], risk_data.google_precision(top)
     except Exception as e:
         # The request's URL carries the key; requests puts it in the error.
-        from modules.redact import redact
         log.warning(f"    Geocode error: {redact(e)}")
+        risk_data.note_geocoder_silent()
     return None, None, ""
 
 
@@ -123,7 +204,9 @@ def geocode_precise(address: str, market: str = "sk") -> tuple[float | None, flo
     """(lat, lng, precision) — precision is "address", "street" or "area"
     (see modules/risk_data). The first of providers(market) that finds the
     address, in the market's country (Slovakia by default); (None, None, "")
-    when none does."""
+    when none does, or there is no address to look up."""
+    if not (address or "").strip():
+        return None, None, ""
     for name in providers(market):
         if name == "mapy":
             got = risk_data.geocode_mapy(address, market)
@@ -139,37 +222,36 @@ def geocode_precise(address: str, market: str = "sk") -> tuple[float | None, flo
 
 
 # ── Places Queries ────────────────────────────────────────────────────────────
-def nearest_transit(lat: float, lng: float) -> float:
-    """Metres to the nearest transit stop, or 9999.0 when none is found.
+def nearest_transit(lat: float, lng: float) -> float | None:
+    """Metres to the nearest transit stop, 9999.0 when there is none, None
+    when neither Google nor OpenStreetMap answered.
 
-    Google's Nearby Search lists results by prominence, not distance, so the
-    first result is often a main station a kilometre away while a tram stop
-    sits at the door: the nearest is the shortest distance over all results."""
+    The nearest is the shortest distance over all results, whatever order
+    they come in."""
     def from_osm():
         osm = _osm_counts(lat, lng)
-        t = osm["nearest_transit_m"] if osm else None
+        if osm is None:
+            return None
+        t = osm["nearest_transit_m"]
         return 9999.0 if t is None else t
     if not GOOGLE_API_KEY:
         return from_osm()
     try:
         dists = [_haversine(lat, lng, plat, plng)
                  for plat, plng in _places_nearby(lat, lng, 2000, ("transit_station",))]
-        if dists:
-            return min(dists)
-    except PlacesUnavailable as e:
-        log.warning(f"    Google Places (New) refused ({e}) — OpenStreetMap instead")
+        return min(dists) if dists else 9999.0
+    except PlacesUnavailable:
         return from_osm()
-    except Exception as e:
-        log.warning(f"    Transit error: {e}")
-    return 9999.0
 
 
-def count_amenities(lat: float, lng: float) -> dict:
+def count_amenities(lat: float, lng: float) -> dict | None:
+    """Groceries, pharmacies and schools nearby; None when neither Google nor
+    OpenStreetMap answered."""
     counts = {"grocery_count": 0, "pharmacy_count": 0, "school_count": 0}
 
     def from_osm():
         osm = _osm_counts(lat, lng)
-        return {k: osm[k] for k in counts} if osm else counts
+        return None if osm is None else {k: osm[k] or 0 for k in counts}
     if not GOOGLE_API_KEY:
         return from_osm()
 
@@ -177,11 +259,8 @@ def count_amenities(lat: float, lng: float) -> dict:
         try:
             counts[key] = len(_places_nearby(lat, lng, AMENITY_RADIUS_METERS, ptypes))
             time.sleep(0.3)
-        except PlacesUnavailable as e:
-            log.warning(f"    Google Places (New) refused ({e}) — OpenStreetMap instead")
+        except PlacesUnavailable:
             return from_osm()
-        except Exception as e:
-            log.warning(f"    Amenity error ({key}): {e}")
 
     return counts
 
@@ -232,11 +311,12 @@ def _risk_points(flag, points: int) -> int:
 
 
 def compute_score(transit_m, amenity_counts, construction, noise, energy) -> tuple[int, str]:
-    """construction / noise: True, False or None (unknown)."""
+    """construction / noise: True, False or None (unknown). Transit (None) and
+    amenities nobody could look up earn nothing until they are answered."""
     score = 0
-    total_amenities = sum(amenity_counts.values())
+    total_amenities = sum(v or 0 for v in (amenity_counts or {}).values())
 
-    if transit_m <= TRANSIT_WALK_METERS:       score += POINTS_TRANSIT
+    if transit_m is not None and transit_m <= TRANSIT_WALK_METERS:       score += POINTS_TRANSIT
     if total_amenities >= 3:                   score += POINTS_AMENITIES
     score += _risk_points(construction, POINTS_CONSTRUCTION)
     score += _risk_points(noise, POINTS_NOISE)
@@ -268,9 +348,13 @@ class OsmUnreachable(RuntimeError):
 def _risks_final(risk: dict, precision: str) -> bool:
     """Whether a point's risk answers are final, so it needn't be asked
     again: a vague geocode never gets any; a precise one needs
-    OpenStreetMap's construction and noise answers."""
+    OpenStreetMap's construction and noise answers, and the flood map's.
+    (Transit and shops nobody answered keep a row due on their own:
+    get_location_rows_missing_risk.)"""
     if precision not in risk_data.PRECISE:
         return True
+    if risk_data.flood_unanswered(risk.get("flood"), risk.get("flood_detail")):
+        return False
     return risk.get("construction") is not None and risk.get("noise") is not None
 
 
@@ -284,13 +368,27 @@ def _check_osm(step: str, asked: int, unanswered: int, done_text: str) -> None:
             f"again on the next run. Check: python -m modules.risk_data probe")
 
 
+class GeocodersUnreachable(RuntimeError):
+    """Most addresses of a step got no answer from any geocoder: no network,
+    or all of them down. Not the same as addresses nobody knows."""
+
+
+def _check_geocoders(asked: int, unanswered: int, done_text: str) -> None:
+    if asked >= 3 and unanswered * 2 > asked:
+        raise GeocodersUnreachable(
+            f"{done_text}, but the geocoders (Mapy.com, Google, OpenStreetMap) didn't answer "
+            f"for {unanswered} of {asked} addresses: they are looked up again on the next run. "
+            f"Check that this computer is online")
+
+
 def run_location_scoring(progress_callback=None, limit: int | None = 200,
                          market: str | None = None) -> int:
     """Score every PASS listing that has no location row yet.
 
     With a Google key: Google geocoding, transit and amenities. Without one:
     Nominatim + OpenStreetMap — real data either way (this used to refuse to
-    run without a key rather than fabricate coordinates). Risk flags always
+    run without a key rather than fabricate coordinates). Transit and shops
+    nobody answered for are stored as NULL and asked again. Risk flags always
     come from modules/risk_data; a flag that can't be determined is stored as
     NULL, and an area-level geocode leaves every risk flag NULL.
     """
@@ -308,9 +406,11 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
     provider = {"mapy": "Mapy.com", "google": "Google", "nominatim": "OpenStreetMap"}[
         providers(market="sk")[0]]
     log.info(f"📍 Scoring {len(listings)} locations ({provider})...")
-    risk_data.reset_osm_pause()
+    global _osm_known
+    _start_run()
     scored = 0
     asked = unanswered = 0
+    geocoded = geo_silent = 0
     tier_emoji = {"PRIME":"⭐","SOLID":"✅","STANDARD":"🟡","POOR":"🔴"}
 
     for i, row in enumerate(listings):
@@ -328,10 +428,17 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
         # agencies offset them), so that is the precision claimed for them.
         if row.get("coords_source") == "listing" and row.get("lat") is not None:
             lat, lng, precision = row["lat"], row["lng"], "street"
+        elif not addr.strip():
+            log.warning(f"  ⚠️ No address to locate: listing {lid}")
+            mark_location_tried(lid)
+            continue
         else:
+            silent = risk_data.geocode_silent
             lat, lng, precision = _geocode(addr, mkt)
+            geocoded += 1
+            geo_silent += lat is None and risk_data.geocode_silent > silent
         if lat is None:
-            log.warning(f"  ⚠️ No geocode: {addr[:50]}")
+            log.warning(f"  ⚠️ No geocode: {addr[:50]} (listing {lid})")
             # To the back of the queue: listings that never geocode would
             # otherwise take the first `limit` places on every run.
             mark_location_tried(lid)
@@ -340,14 +447,11 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
         risk = _assess(lat, lng, precision, mkt)
         asked += 1
         unanswered += risk.get("osm_ok") is False
-        if GOOGLE_API_KEY:
-            transit   = nearest_transit(lat, lng)
-            amenities = count_amenities(lat, lng)
-        else:
-            transit = risk["nearest_transit_m"]
-            transit = 9999.0 if transit is None else transit
-            amenities = {k: risk[k] or 0 for k in
-                         ("grocery_count", "pharmacy_count", "school_count")}
+        _osm_known = (lat, lng, None if risk.get("osm_ok") is False else risk)
+        transit   = nearest_transit(lat, lng)
+        amenities = count_amenities(lat, lng)
+        _osm_known = None
+        shops = dict.fromkeys(PLACE_COUNTS) if amenities is None else amenities
         ind, ind_name = is_industrial(dist) if mkt == "sk" else is_industrial(dist, mkt)
         score, tier  = compute_score(transit, amenities, risk["construction"],
                                      risk["noise"], energy)
@@ -357,11 +461,10 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
             "listing_id":           lid,
             "lat":                  lat,
             "lng":                  lng,
-            "nearest_transit_m":    round(transit, 1),
-            "amenity_count":        sum(amenities.values()),
-            "grocery_count":        amenities["grocery_count"],
-            "pharmacy_count":       amenities["pharmacy_count"],
-            "school_count":         amenities["school_count"],
+            "nearest_transit_m":    None if transit is None else round(transit, 1),
+            "amenity_count":        None if amenities is None else sum(amenities.values()),
+            **{k: shops[k] for k in PLACE_COUNTS},
+            "facts_checked_at":     None if transit is None or amenities is None else now,
             "construction_risk":    _flag(risk["construction"]),
             "construction_detail":  risk["construction_detail"],
             "noise_flag":           _flag(risk["noise"]),
@@ -369,8 +472,10 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
             "flood_zone":           _flag(risk["flood"]),
             "flood_detail":         risk["flood_detail"],
             "geo_precision":        precision,
-            # Only answers that are final: a point OpenStreetMap didn't
-            # answer stays due, and run_risk_backfill asks it again.
+            "geo_checked_at":       now,
+            # Only answers that are final: a point OpenStreetMap
+            # or the flood map didn't answer stays due, and run_risk_backfill
+            # asks it again.
             "risk_checked_at":      now if _risks_final(risk, precision) else None,
             "risk_tried_at":        now,
             "walkability_score":    score,
@@ -385,40 +490,119 @@ def run_location_scoring(progress_callback=None, limit: int | None = 200,
         flags = " ".join(n for n, v in (("🏗", risk["construction"]),
                                         ("🔊", risk["noise"]),
                                         ("🌊", risk["flood"])) if v)
-        log.info(f"  {e} {tier} {score}/100 | Transit: {transit:.0f}m | "
-                 f"Amenities: {sum(amenities.values())} | {precision} {flags} | {addr[:40]}")
+        log.info(f"  {e} {tier} {score}/100 | "
+                 f"Transit: {'?' if transit is None else f'{transit:.0f}m'} | "
+                 f"Amenities: {'?' if amenities is None else sum(amenities.values())} | "
+                 f"{precision} {flags} | {addr[:40]}")
         scored += 1
         time.sleep(SCRAPE_DELAY_SEC)
 
     log.info(f"✅ Location scoring done. {scored} scored.")
+    _check_geocoders(geocoded, geo_silent, f"{scored} scored")
     _check_osm("Location IQ", asked, unanswered, f"{scored} scored")
     return scored
+
+
+# A Nominatim answer this close to the stored point is the one it came from.
+_SAME_POINT_M = 50
+
+
+def _recheck_geocodes(limit: int, market: str | None) -> None:
+    """Look once more at the rows geocoded under the older rules. "street":
+    OpenStreetMap's middle of a whole quarter counted as one, and the noise
+    and flood risk judged there said "clear" of a flat anywhere in it. Asked of
+    Nominatim (free), only the rows that did come from it change. "area" with
+    a street and house number in the address: the number came after the row,
+    or nothing knew it then."""
+    left = limit
+    for row in get_geocodes_to_recheck(market):
+        addr, mkt = row.get("address_raw") or row.get("district") or "", row.get("market") or "sk"
+        vague = row["geo_precision"] == "area"
+        if not addr.strip() or (vague and not has_house_number(addr)):
+            mark_geocode_checked(row["listing_id"])
+            continue
+        if left <= 0:
+            continue
+        left -= 1
+        silent = risk_data.geocode_silent
+        if vague:
+            lat, lng, precision = _geocode(addr, mkt)
+        else:
+            lat, lng, precision = risk_data.geocode_nominatim(addr, market=mkt)
+        if risk_data.geocode_silent > silent and lat is None:
+            return                          # nobody answers now: the next run asks
+        moved = None
+        if lat is not None:
+            if vague and precision in risk_data.PRECISE:
+                moved = (lat, lng, precision)
+            elif not vague and precision == "area" and row["lat"] is not None and (
+                    _haversine(row["lat"], row["lng"], lat, lng) <= _SAME_POINT_M):
+                moved = (row["lat"], row["lng"], "area")
+        mark_geocode_checked(row["listing_id"], moved)
+
+
+# risk_data.assess's name for each answer, and its columns.
+_RISK_COLUMNS = (("construction", "construction_risk", "construction_detail"),
+                 ("noise", "noise_flag", "noise_detail"),
+                 ("flood", "flood_zone", "flood_detail"))
+
+
+def _facts_due(row: dict) -> bool:
+    """Whether the stored transit or shops may be an outage's, not an answer."""
+    transit, shops = row.get("nearest_transit_m"), row.get("amenity_count")
+    return (transit is None or shops is None
+            or (not row.get("facts_checked_at") and (transit >= 9999 or shops == 0)))
+
+
+def _only_flood_due(row: dict) -> bool:
+    """A located row that has everything but the flood map's answer."""
+    return (row.get("geo_precision") in risk_data.PRECISE
+            and row.get("construction_risk") is not None and row.get("noise_flag") is not None
+            and row.get("flood_zone") is None and not _facts_due(row))
+
+
+def _found_facts(row: dict, risk: dict) -> dict:
+    """The transit and shop columns to write from OpenStreetMap's answer, where
+    the row has none it can rely on ({}: it didn't answer)."""
+    if risk.get("osm_ok") is False or "nearest_transit_m" not in risk:
+        return {}
+    out = {"facts_checked_at": datetime.now(timezone.utc).isoformat()}
+    if _facts_due(row):
+        if row.get("nearest_transit_m") is None or row["nearest_transit_m"] >= 9999:
+            found = risk["nearest_transit_m"]
+            out["nearest_transit_m"] = 9999.0 if found is None else round(found, 1)
+        if not row.get("amenity_count"):
+            out.update({k: risk.get(k) or 0 for k in PLACE_COUNTS})
+            out["amenity_count"] = sum(out[k] for k in PLACE_COUNTS)
+    return out
 
 
 def run_risk_backfill(limit: int = 100, progress_callback=None,
                       market: str | None = None) -> int:
     """Give location rows their noise, flood and construction answers: rows
     from before the real risk data existed (a stored False for each, no
-    record of the geocode's precision), and rows OpenStreetMap didn't answer
-    for. A row that knows its point and precision is asked about that point
-    again; an older one uses the portal's map pin when the listing has one, as
-    in run_location_scoring, or geocodes the address again to learn the
-    precision before anything is judged. The location score and tier are
-    recomputed from the new flags with the stored transit and amenity facts.
+    record of the geocode's precision), and rows OpenStreetMap or the flood map
+    didn't answer for. A row that knows its point and precision is asked about
+    that point again; an older one uses the portal's map pin when the listing
+    has one, as in run_location_scoring, or geocodes the address again to learn
+    the precision before anything is judged. Transit and shops the row never
+    got (an outage was once stored as 9999 m and none) come from the same
+    OpenStreetMap answer, and the location score and tier are recomputed.
 
     First, every row with an unknown flag is re-scored from what it stores
     (half points for unknown, compute_score), so the rows nobody can check
     follow the same rule as the new ones."""
     from database import rescore_unknown_risk_locations
+    _start_run()
+    forget_unanswered_places()
+    _recheck_geocodes(limit, market)
     rescored = rescore_unknown_risk_locations(compute_score)
     if rescored:
         log.info(f"   {rescored} location score(s) redone: unknown noise or construction "
                  "now earns half its points")
-    rows = get_location_rows_missing_risk(limit)
-    if market is not None:
-        rows = [r for r in rows if (r.get("market") or "sk") == market]
-    risk_data.reset_osm_pause()
+    rows = get_location_rows_missing_risk(limit, market=market)
     done = asked = unanswered = 0
+    geocoded = geo_silent = 0
     for i, row in enumerate(rows):
         if progress_callback:
             progress_callback(i + 1, len(rows), (row.get("address_raw") or "")[:50])
@@ -431,18 +615,44 @@ def run_risk_backfill(limit: int = 100, progress_callback=None,
             # (possibly paid) geocode.
             lat, lng, precision = row["lat"], row["lng"], row["geo_precision"]
         else:
+            silent = risk_data.geocode_silent
             lat, lng, precision = _geocode(addr, mkt)
+            geocoded += 1
+            if lat is None and risk_data.geocode_silent > silent:
+                # Nobody answered: that says nothing about the address.
+                geo_silent += 1
+                mark_risk_tried(row["listing_id"])
+                continue
             if lat is None:
                 lat, lng, precision = row.get("lat"), row.get("lng"), "area"
         if lat is None:
+            mark_risk_tried(row["listing_id"])
+            continue
+        if _only_flood_due(row):
+            if risk_data.flood_paused(mkt):
+                mark_risk_tried(row["listing_id"])
+                continue
+            flood, detail = risk_data.ask_flood(lat, lng, mkt)
+            update_location_risk(row["listing_id"], {
+                **{c: row[c] for _, *cols in _RISK_COLUMNS for c in cols},
+                "geo_precision": precision, "flood_zone": _flag(flood), "flood_detail": detail,
+            }, checked=not risk_data.flood_unanswered(flood, detail))
+            done += flood is not None
+            time.sleep(1.0)
             continue
         risk = _assess(lat, lng, precision, mkt)
         asked += 1
         unanswered += risk.get("osm_ok") is False
-        transit = row.get("nearest_transit_m")
+        # A source that is down now doesn't undo what it answered before (a
+        # row without a precision holds the old stubs' answers, not real ones).
+        if precision in risk_data.PRECISE and row.get("geo_precision"):
+            for name, flag, detail in _RISK_COLUMNS:
+                if risk[name] is None and row.get(flag) is not None:
+                    risk = {**risk, name: bool(row[flag]), f"{name}_detail": row[detail]}
+        facts = _found_facts(row, risk)
+        now_has = {**row, **facts}
         score, tier = compute_score(
-            9999.0 if transit is None else transit,
-            {"amenities": row.get("amenity_count") or 0},
+            now_has.get("nearest_transit_m"), {"amenities": now_has.get("amenity_count")},
             risk["construction"], risk["noise"], row.get("energy_class"))
         update_location_risk(row["listing_id"], {
             "construction_risk":   _flag(risk["construction"]),
@@ -457,9 +667,11 @@ def run_risk_backfill(limit: int = 100, progress_callback=None,
             "location_score":      score,
             "location_tier":       tier,
             "walkability_score":   score,
+            **facts,
         }, checked=_risks_final(risk, precision))
         done += 1
         time.sleep(1.0)
+    _check_geocoders(geocoded, geo_silent, f"{done} listings")
     _check_osm("Risk backfill", asked, unanswered, f"{done} listings")
     return done
 

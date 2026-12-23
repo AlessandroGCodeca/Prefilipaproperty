@@ -93,7 +93,9 @@ class TestGoogleNearestTransit:
             raise ConnectionError("offline")
         monkeypatch.setattr(liq, "GOOGLE_API_KEY", "test-key")
         monkeypatch.setattr(liq, "requests", SimpleNamespace(post=boom))
-        assert liq.nearest_transit(*FLAT) == 9999.0
+        # Nobody answered: unknown, not "no stop" (9999 m was kept for good).
+        monkeypatch.setattr(liq, "_osm_counts", lambda lat, lng: None)
+        assert liq.nearest_transit(*FLAT) is None
 
     def test_request_itself_is_unchanged(self, monkeypatch):
         calls = []

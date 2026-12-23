@@ -23,6 +23,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
 from database import get_unparsed_descriptions, update_description_features
+from modules import llm_enrichment
 from modules.llm_enrichment import (ask_json_many, description_request, is_enabled,
                                     parse_description)
 
@@ -90,6 +91,8 @@ def run_description_enrichment(limit: int = 200, progress_callback=None,
         return 0
 
     log.info(f"📝 Parsing {len(pending)} descriptions via Claude...")
+    llm_enrichment.reset_errors()
+    answered = 0
     batched = None
     if batch:
         asks = [description_request(r["description"], r.get("market") or "sk") for r in pending]
@@ -108,7 +111,11 @@ def run_description_enrichment(limit: int = 200, progress_callback=None,
                       else parse_description(row["description"], market=row_market))
         if not result:
             # Leave desc_parsed=0 so a later run retries; `limit` caps the cost.
+            if batched is None and llm_enrichment.outage():
+                log.warning(f"  ⚠️ stopped after {i} of {len(pending)}: {llm_enrichment.outage()}")
+                break
             continue
+        answered += 1
         try:
             update_description_features(row["id"], _to_features(result))
             parsed_n += 1
@@ -118,6 +125,10 @@ def run_description_enrichment(limit: int = 200, progress_callback=None,
         if i % 20 == 0 or i == len(pending):
             log.info(f"  progress {i}/{len(pending)} (parsed: {parsed_n})")
 
+    if batch:
+        # The daily run's step shows as failed, not "✅ 0". The dashboard's
+        # buttons go on to their next step (scoring) without Claude.
+        llm_enrichment.check_answered(len(pending), answered)
     log.info(f"✅ Description enrichment done. {parsed_n} parsed.")
     return parsed_n
 

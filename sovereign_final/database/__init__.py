@@ -83,7 +83,8 @@ from database.scores import (
     upsert_cashflow, upsert_location, get_location_rows_missing_risk,
     update_location_risk, rescore_unknown_risk_locations, get_unscored_cashflow,
     get_unscored_location,
-    mark_location_tried,
+    mark_location_tried, mark_risk_tried, forget_unanswered_places,
+    get_geocodes_to_recheck, mark_geocode_checked, has_house_number,
 )
 from database.title_deeds import (
     purge_old_lv_texts,
@@ -194,7 +195,8 @@ __all__ = [
     "update_location_risk",
     "get_unscored_cashflow",
     "get_unscored_location",
-    "mark_location_tried",
+    "mark_location_tried", "mark_risk_tried", "forget_unanswered_places",
+    "get_geocodes_to_recheck", "mark_geocode_checked", "has_house_number",
     "set_lv_status",
     "reset_demo_rejections",
     "purge_old_lv_texts",
