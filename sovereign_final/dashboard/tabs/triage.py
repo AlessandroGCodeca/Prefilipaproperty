@@ -17,7 +17,7 @@ from pandas.api.types import is_numeric_dtype
 
 import markets
 
-from dashboard.fmt import _features_label, _lv_state, esc, money
+from dashboard.fmt import _digest, _features_label, _lv_state, esc, money
 
 # Always shown, first and pinned; the column chooser hides any other.
 PINNED = ("", "Grade", "Title", "Price", "Surplus")
@@ -335,7 +335,7 @@ def render(v) -> None:
                 "Size":    st.column_config.NumberColumn(format="%d m²"),
                 "Rent":    money_col("Rent"),
                 "Surplus": money_col("Surplus", pinned=True),
-                "+2pp":    money_col("+2pp", help="s.r.o. surplus at the mortgage rate + 2 pp"),
+                "+2pp":    money_col("+2pp", help="Monthly surplus at the mortgage rate + 2 pp"),
                 "Below%":  st.column_config.NumberColumn(
                     format="%.0f%%", help="Asking €/m² below the regional median "
                                           "(negative = above it; blank = no benchmark)"),
@@ -353,7 +353,10 @@ def render(v) -> None:
             # D3: a ticked row shows that flat's summary under the table;
             # UX5: several ticked can be starred, compared or passed at once.
             on_select="rerun", selection_mode="multi-row",
-            key=f"triage_pick{st.session_state.get('triage_gen', 0)}",
+            # The browser keeps ticked row NUMBERS under this key: with other
+            # rows (a filter, a price change) they would be other flats, so
+            # the key carries the rows.
+            key=f"triage_pick{st.session_state.get('triage_gen', 0)}_{_digest(df['_id'])}",
         )
         rows = (picked.selection.rows if picked else []) or []
         chosen = [by_id[df.iloc[r]["_id"]] for r in rows if df.iloc[r]["_id"] in by_id]

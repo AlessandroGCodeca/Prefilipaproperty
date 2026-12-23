@@ -75,7 +75,7 @@ try:
     n = getattr(mod, {func!r})(**json.loads({_json.dumps(kwargs)!r}))
     print(json.dumps({{"ok": True, "n": n}}))
 except Exception as e:
-    print(json.dumps({{"ok": False, "error": str(e)}}))
+    print(json.dumps({{"ok": False, "error": str(e) or type(e).__name__}}))
 """
     try:
         out, err = run_killing_tree([sys.executable, "-c", wrapper], SCRAPER_TIMEOUT_S)
