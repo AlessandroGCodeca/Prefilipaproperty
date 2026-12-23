@@ -376,7 +376,7 @@ def render_card(l, v):
             st.markdown(f'<div class="muted" style="margin-top:6px;color:var(--caution)">⚠ Rent uses '
                         f'{why}. Check local rents before trusting the surplus.</div>',
                         unsafe_allow_html=True)
-        # This flat type's own rental comps and how long such ads stay up
+        # This flat type's own rental comps
         # (engine/rent_comps, M10 of the 12 Nov audit).
         if not cz_mkt and not using_demo:
             from dashboard.listing_cache import rent_types

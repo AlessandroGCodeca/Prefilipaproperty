@@ -173,6 +173,53 @@ def requeue_scores_with_stale_property_tax(market: str = "sk") -> int:
     return n
 
 
+def requeue_scores_with_stale_rent(market: str = "sk", rates: dict | None = None) -> int:
+    """Drop the scores of `market` whose rent is no longer what the engine
+    gives: the live rate in `rates` (engine.rent_comps.load_live_rates) moved,
+    a flat type got a rate of its own, or the listing's district was
+    corrected. The rebuild of the comps compares only with the rebuild before
+    it, so a rate drifting 1.8 % at a time never reached a scored listing.
+    Compares each score's stored rent with today's, at the comps' own
+    threshold, and the place the rent is for. Returns how many it dropped."""
+    from engine.financial import get_rent_estimate, match_rent_key
+    from engine.regional_prices import place_abroad
+    from engine.rent_comps import RESCORE_THRESHOLD
+    kw = _market_kw(market)
+    conn = _db.get_conn()
+    try:
+        if not _has_table(conn, "cashflow_scores"):
+            return 0
+        _ensure_cashflow_columns(conn)
+        _ensure_enrichment_columns(conn)
+        only, params = _market_sql(conn, market, "l.")
+        rows = conn.execute(f"""
+            SELECT l.id, l.size_m2, l.district, l.address_raw, l.rooms, l.has_parking,
+                   l.furnished, l.has_balcony, c.estimated_rent_eur, c.rent_key
+            FROM listings l JOIN cashflow_scores c ON c.listing_id = l.id
+            -- Only what get_unscored_cashflow() would score again.
+            WHERE l.is_active = 1 AND l.price_eur > 0 AND l.size_m2 > 0
+              AND l.lv_status != 'REJECTED'{only}
+        """, params).fetchall()
+        n = 0
+        for r in rows:
+            district, stored = r["district"] or "", r["estimated_rent_eur"]
+            moved = bool(r["rent_key"]) and r["rent_key"] != match_rent_key(district, **kw)
+            if not moved and stored:
+                try:
+                    now = get_rent_estimate(district, r["size_m2"], rooms=r["rooms"],
+                                            parking=r["has_parking"], furnished=r["furnished"],
+                                            balcony=r["has_balcony"], rates=rates, **kw)
+                except LookupError:      # no rent there any more: the comps'
+                    continue             # rebuild decides, it knows why
+                moved = abs(now / stored - 1) >= RESCORE_THRESHOLD
+            if moved or place_abroad(district, r["address_raw"]):
+                n += _drop_cashflow_score(conn, r["id"])
+        conn.commit()
+    finally:
+        conn.close()
+    return n
+
+
 def requeue_scores_from_older_model(market: str | None = None) -> int:
     """Drop the scores worked out by an older version of the engine
     (engine.financial.SCORING_MODEL_VERSION) or under another year's tax

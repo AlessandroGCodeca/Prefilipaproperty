@@ -7,7 +7,8 @@ most specific first, as the Slovak one does:
 
   1. a Prague district ("Praha 1" … "Praha 22")
   2. a Brno city district (one of its 29 městské části)
-  3. an okres (one of the 76, recognised by its name or its town)
+  3. an okres (one of the 76, recognised by its name, its town, or any
+     municipality in it — the list in engine/property_tax_cz_data.json)
   4. a kraj (one of the 14)
 
 The kraj and okres figures ship in engine/cz_regional_prices.csv, built by
@@ -44,6 +45,8 @@ resolves to no okres has no benchmark and is WHITE — never a guessed GREEN.
 from __future__ import annotations
 
 import csv
+import functools
+import json
 import logging
 import os
 import re
@@ -180,21 +183,117 @@ _BRNO_NEEDLES = sorted(((_pattern(d), d) for d in BRNO_DISTRICTS),
                        key=lambda pd: len(pd[0].pattern), reverse=True)
 
 
-def okres_for_district(district: str) -> str | None:
-    """The okres a Czech district string names, or None."""
+# ── Every Czech municipality and its okres ────────────────────────────────────
+# From RÚIAN, shipped with the property-tax tables. Two thirds of the people
+# outside Prague live in a municipality that isn't its okres's town: without
+# the list a flat in Havířov or Litvínov has no benchmark and is WHITE at any
+# price.
+_MUNI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "property_tax_cz_data.json")
+_NAME_TAIL = {"nad", "pod", "u", "v", "ve", "na"}
+
+
+def _spelled(text: str) -> str:
+    """_words with the diacritics kept."""
+    return " ".join(re.findall(r"\w+", unicodedata.normalize("NFC", text or "").lower()))
+
+
+@functools.lru_cache(maxsize=1)
+def _municipalities() -> tuple[dict[str, list[tuple[str, str]]], int]:
+    """({folded name: [(name with diacritics, okres), …]}, most words in a name)."""
+    try:
+        with open(_MUNI_PATH, encoding="utf-8") as f:
+            rows = json.load(f)["municipalities"]
+    except (OSError, ValueError, KeyError) as e:
+        log.warning(f"Czech municipality list not read ({e}): only okres towns are known")
+        rows = []
+    names: dict[str, list[tuple[str, str]]] = {}
+    for name, okres, _ in rows:
+        names.setdefault(_words(name), []).append((_spelled(name), okres))
+    return names, max((len(n.split()) for n in names), default=0)
+
+
+def _municipality_at(words: list[str], i: int) -> tuple[int, list[tuple[str, str]]] | None:
+    """(words in it, [(name, okres), …]) of the longest municipality name
+    starting at word `i` of _spelled words, or None. Written with diacritics
+    it is that municipality alone: "Výškov" (okres Louny) is not Vyškov. Not
+    the start of a longer name the list doesn't hold ("Lhota pod …")."""
+    names, longest = _municipalities()
+    for n in range(min(longest, len(words) - i), 0, -1):
+        spelled = " ".join(words[i:i + n])
+        rows = names.get(_fold(spelled))
+        if rows:
+            if len(words) > i + n + 1 and words[i + n] in _NAME_TAIL:
+                return None
+            return n, [r for r in rows if r[0] == spelled] or rows
+    return None
+
+
+def _another_place(words: list[str], start: int, end: int, okres: str) -> bool:
+    """True when words[start:end], an okres town's name, is part of a longer
+    municipality name ("Benešov" in "Horní Benešov") or, spelled with its
+    diacritics, another municipality."""
+    for i in range(start + 1):
+        hit = _municipality_at(words, i)
+        if hit and i + hit[0] >= end:
+            if i < start or i + hit[0] > end:
+                return True
+            return okres not in {o for _, o in hit[1]}
+    return False
+
+
+def municipality_okresy(name: str) -> set[str]:
+    """Every okres with a municipality of the name `name` starts with."""
+    words = _spelled(name).split()
+    hit = _municipality_at(words, 0) if words else None
+    return {okres for _, okres in hit[1]} if hit else set()
+
+
+def municipality_okres(district: str) -> str | None:
+    """The okres of the municipality a district string starts with ("Litvínov
+    - Janov"), or None: a name municipalities of several okresy share has
+    none, nor has a string whose comma-separated parts lie in two."""
+    found = set()
+    for part in (district or "").split(","):
+        okresy = municipality_okresy(part)
+        if len(okresy) > 1:
+            return None
+        found |= okresy
+    return found.pop() if len(found) == 1 else None
+
+
+_OKRES_WORD_RE = re.compile(r"(?<!\w)okr(?:es)?\s+")
+
+
+def stated_okres(district: str) -> str | None:
+    """The okres a district string names outright: "Litvínov, okres Most",
+    "Litvínov (okres Most)", "Litvínov, okr. Most"."""
     text = _words(district)
-    if not text:
-        return None
-    # "Benešov nad Ploučnicí, okres Děčín": the okres it names outright wins.
-    for m in re.finditer(r"(?<!\w)okr(?:es)?\s+", text):
+    for m in _OKRES_WORD_RE.finditer(text):
         tail = text[m.end():]
         for rx, okres in _OKRES_NEEDLES:
             if rx.match(tail):
                 return okres
-    for rx, okres in _OKRES_NEEDLES:
-        if rx.search(text):
-            return okres
     return None
+
+
+@functools.lru_cache(maxsize=8192)
+def okres_for_district(district: str) -> str | None:
+    """The okres a Czech district string names, or None: the one it states,
+    else its okres town's, else its municipality's."""
+    text = _words(district)
+    if not text:
+        return None
+    okres = stated_okres(district)
+    if okres:
+        return okres
+    words = _spelled(district).split()
+    for rx, okres in _OKRES_NEEDLES:
+        for m in rx.finditer(text):
+            start = len(text[:m.start()].split())
+            if not _another_place(words, start, start + len(m.group().split()), okres):
+                return okres
+    return municipality_okres(district)
 
 
 def kraj_for_district(district: str) -> str | None:
@@ -215,7 +314,8 @@ def brno_district(district: str) -> str | None:
     """Brno's městská část a district string names, or None. Only within
     Brno: "Vinohrady" alone is Prague's Vinohrady as often as Brno's."""
     text = _words(district)
-    if "brno" not in text:
+    # "Slatina, okres Brno-venkov" is a village, not Brno's Slatina.
+    if "brno" not in text or (stated_okres(district) or "Brno-město") != "Brno-město":
         return None
     for rx, name in _BRNO_NEEDLES:
         if rx.search(text):

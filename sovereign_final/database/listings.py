@@ -12,7 +12,7 @@ from database.prices import (
 )
 from database.schema import (
     _ensure_dev_project_column, _ensure_enrichment_columns, _ensure_location_columns,
-    _ensure_market_columns, _has_table, _market_sql,
+    _ensure_market_columns, _has_table, _market_kw, _market_sql,
 )
 from database.scores import _address_moved, _drop_cashflow_score, _drop_location_score
 
@@ -779,6 +779,13 @@ def upsert_listing(data: dict):
         if (existing and not (existing[1] or "").strip()
                 and (data.get("district") or "").strip()):
             _drop_cashflow_score(conn, data["id"])
+        # A district corrected to a place with another rent ("Košice" on the
+        # card, "Košice I" on the page): scored again there.
+        elif existing and (data.get("district") or "").strip():
+            from engine.financial import match_rent_key
+            kw = _market_kw(market)
+            if match_rent_key(data["district"], **kw) != match_rent_key(existing[1], **kw):
+                _drop_cashflow_score(conn, data["id"])
         # A corrected size or room count (a portal's 55 m² that was 65 m²):
         # the rent, the price per m² and the grade all move with it. So does
         # a room count the row had none of.

@@ -488,6 +488,10 @@ _KEYS_BY_SPECIFICITY = sorted(
 _KEY_PATTERNS = {k: re.compile(rf"(?<!\w){re.escape(_fold(k))}(?!\w)")
                  for k in _KEYS_BY_SPECIFICITY}
 
+# Keys that are an area's adjective, meant for every village whose name starts
+# with it ("Turčianske Jaseno", "Zvolenská Slatina").
+_AREA_KEYS = {"turčianske", "zvolenská"}
+
 # Words that name no place on their own. A district that is only these ("Nové",
 # "Mesto", "Banská") used to match the first longer key containing it — "Nové"
 # and "Mesto" both came out as Nové Mesto nad Váhom's €6.80.
@@ -570,6 +574,8 @@ def match_rent_key(district: str, market: str = "sk") -> str:
         from engine import rent_cz
         return rent_cz.match_rent_key(district)
     key = (district or "").lower().strip()
+    # "Košice - okolie", "Košice – okolie": the villages, not the city.
+    key = re.sub(r"(?<!\w)(košice|kosice)\s*[-–]?\s*okolie", r"\1-okolie", key)
     folded = _fold(key)
 
     # 1. Exact match — including the city-only keys and the kraj fallbacks.
@@ -580,7 +586,7 @@ def match_rent_key(district: str, market: str = "sk") -> str:
 
     # 2. A city part of Košice: its okres's rent ("Košická Nová Ves" is
     #    Košice III; "Staré Mesto, Košice" Košice I, not Bratislava's).
-    from engine.regional_prices import kosice_part
+    from engine.regional_prices import in_longer_name, kosice_part
     part = kosice_part(key)
     if part:
         return f"košice {part[1].lower()}"
@@ -593,7 +599,10 @@ def match_rent_key(district: str, market: str = "sk") -> str:
     for known in _KEYS_BY_SPECIFICITY:
         if outside_ba and known in _BA_CITY_PART_KEYS:
             continue
-        if _KEY_PATTERNS[known].search(folded):
+        # ... but not from inside another village's name: "Trnavá Hora" is
+        # not Trnava, "Slovenské Nové Mesto" not Bratislava's Nové Mesto.
+        if _KEY_PATTERNS[known].search(folded) and (
+                known in _AREA_KEYS or not in_longer_name(known, key)):
             return known
 
     # 3. A shortened name: the district is the first word(s) of exactly one
@@ -609,7 +618,8 @@ def match_rent_key(district: str, market: str = "sk") -> str:
 
     # 4. City-name anchor.
     for city, fallback_key in _CITY_ANCHORS:
-        if _fold(city) in folded:
+        if re.search(rf"(?<!\w){re.escape(_fold(city))}(?!\w)", folded) \
+                and not in_longer_name(city, key):
             return fallback_key if fallback_key in RENT_PER_M2 else "default"
 
     # 5. A town with no rent entry of its own: its kraj's median.

@@ -1082,7 +1082,7 @@ areas `TATRY`, `LIPTOV`, `BA1`, `PRAHA1`, `PRAHA2`) from Inside Airbnb,
 AirDNA or a local manager, and check the town's rules first.
 
 The card also shows this flat type's rental comps (rooms; furnishing in
-RENT COMPS) and how long such rental ads stay up. A Slovak **cooperative
+RENT COMPS). A Slovak **cooperative
 flat** (družstevný byt) is marked 🏘 COOPERATIVE · NO OWN LV and never
 called clean.
 

@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from database import (
     get_unscored_cashflow, upsert_cashflow, init_db, requeue_scores_without_benchmark,
     requeue_scores_with_stale_class, requeue_scores_from_older_model,
-    requeue_scores_with_stale_property_tax,
+    requeue_scores_with_stale_property_tax, requeue_scores_with_stale_rent,
 )
 from engine.financial import (
     analyse, result_to_db_dict, deal_extras, base_rent_rate, match_rent_key,
@@ -25,6 +25,11 @@ log = logging.getLogger(__name__)
 
 def _mkw(market: str) -> dict:
     return {} if market == "sk" else {"market": market}
+
+
+def _abroad(row: dict) -> bool:
+    from engine.regional_prices import place_abroad
+    return place_abroad(row.get("district"), row.get("address_raw"))
 
 
 def _rebuild_czech_district_prices() -> None:
@@ -69,11 +74,6 @@ def run_scoring(progress_callback=None, market: str | None = None) -> int:
         taxed = requeue_scores_with_stale_property_tax(market=m)
         if taxed:
             log.info(f"♻️  {taxed} {m.upper()} scores used an older property tax — re-scoring them.")
-    listings = get_unscored_cashflow(market=market)
-    if not listings:
-        log.info("✅ No new listings to score.")
-        return 0
-
     # Live €/m² from prenájom comps (engine/rent_comps), read once per run and
     # market. Empty when no rentals have been scraped yet — the baseline then
     # applies.
@@ -87,6 +87,19 @@ def run_scoring(progress_callback=None, market: str | None = None) -> int:
                 log.info(f"🏘️  Using live rent comps for {len(rates_by_market[m])} "
                          f"districts ({m.upper()}).")
         return rates_by_market[m]
+
+    for m in ([market] if market else ["sk", "cz"]):
+        moved = requeue_scores_with_stale_rent(market=m, rates=rates_for(m))
+        if moved:
+            log.info(f"♻️  {moved} {m.upper()} scores used an older rent — re-scoring them.")
+    # A flat abroad has no rent, tax or median in either market: not scored.
+    unscored = get_unscored_cashflow(market=market)
+    listings = [r for r in unscored if not _abroad(r)]
+    if len(listings) < len(unscored):
+        log.info(f"  ℹ️ {len(unscored) - len(listings)} listing(s) abroad not scored.")
+    if not listings:
+        log.info("✅ No new listings to score.")
+        return 0
 
     log.info(f"💰 Scoring {len(listings)} listings...")
     scored = 0
@@ -160,6 +173,8 @@ def waiting_for_rent(market: str = "cz") -> dict[str, int]:
     rates = load_live_rates(market=market)
     waiting: Counter = Counter()
     for row in get_unscored_cashflow(market=market):
+        if _abroad(row):        # no rental comps will ever come for it
+            continue
         district = row.get("district") or ""
         try:
             base_rent_rate(district, rates, market=market)

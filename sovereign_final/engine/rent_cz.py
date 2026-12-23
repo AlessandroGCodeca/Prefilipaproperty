@@ -125,10 +125,30 @@ def _known_place(name: str) -> bool:
     return ("N:" + pfold(name).replace("-", " ").replace("–", " ").strip()) in _place_table()
 
 
+# ", okres Most", "(okres Most)", "okr. Most": where the town is, not the town.
+_STATED_OKRES_RE = re.compile(r"[\s,(\-–]*(?<!\w)okr(?:es(?!\w)|\.)\s*[^,()]+\)?", re.I)
+
+
+def _own_town(district: str) -> str:
+    """The district string without the okres it states or, in "Otrokovice,
+    Zlín", without the okres town after a municipality of that okres. A
+    city's part named first ("Malenovice, Zlín") keeps its city."""
+    from engine.regional_prices_cz import municipality_okresy, okres_for_district
+    text = _STATED_OKRES_RE.sub("", district or "").strip(" ,-–")
+    if not text:
+        return district or ""
+    first, _, rest = text.partition(",")
+    if rest.strip() and okres_for_district(rest) in municipality_okresy(first):
+        return first.strip()
+    return text
+
+
 def match_rent_key(district: str) -> str:
     """The rent key for a Czech district string: a table key found in it as
     whole words (longest first, with or without diacritics), else the name
-    of the town it names — or "default" for a blank one."""
+    of the town it names — or "default" for a blank one. A town in a big
+    city's okres is not the city: "Litovel, okres Olomouc" is Litovel."""
+    district = _own_town(district)
     folded = _fold(district or "").strip()
     if not folded:
         return "default"

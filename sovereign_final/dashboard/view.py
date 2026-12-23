@@ -202,8 +202,10 @@ def build(sb, view_market) -> View:
     data = [l for l in data if passes_filters(l)]
     # One copy per flat, chosen among the copies that passed the filters above.
     if hide_dups:
+        from database import get_followed
         from engine.duplicates import one_per_flat
-        data = one_per_flat(data)
+        data = one_per_flat(data, followed={f["id"] for f in get_followed()}
+                            if not using_demo else frozenset())
     # Listings in the database that the sidebar (filters, hidden portal copies)
     # keeps off the page — an empty list then means "widen the filters", not
     # "the database is empty".
