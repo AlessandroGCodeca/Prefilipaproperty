@@ -694,7 +694,9 @@ def _rescreen_lv_passes(conn) -> int:
       flag: every flat rejected on a lien is checked again;
     - version 4 added twelve kinds of entry and stopped passing a part C
       entry no rule names (every PASS again), and recognises one-word bank
-      names such as Privatbanka and SLSP (every lien rejection again)."""
+      names such as Privatbanka and SLSP (every lien rejection again);
+    - version 5 reads court orders since 2016, every note under an owner and
+      every entry of part C (every PASS again)."""
     from modules.lv_screen import RULES_VERSION
     conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
     row = conn.execute("SELECT value FROM app_state WHERE key = 'lv_rules_sk'").fetchone()
@@ -702,9 +704,8 @@ def _rescreen_lv_passes(conn) -> int:
     if stored >= RULES_VERSION:
         return 0
     n = 0
-    # Every version so far changes what a PASS means (2, 4) or which liens
-    # reject (3, 4), so both groups go back whenever the rules are newer.
-    if stored < 4:
+    # Versions 2, 4 and 5 change what a PASS means, 3 and 4 which liens reject.
+    if stored < 5:
         n += conn.execute(
             "UPDATE listings SET lv_status = 'PENDING', "
             "lv_detail = 'Checked again under updated LV rules (more kinds of entry "

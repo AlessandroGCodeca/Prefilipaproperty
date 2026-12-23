@@ -81,14 +81,21 @@ _RULES = (
     ("súdny spor",     "distress",    _OWNERSHIP_RULING_RE),
     # A pledgee has started enforcing its lien: the bank's name on the note
     # clears nothing.
-    ("výkon záložného práva", "distress", r"vykon\w*\s+zalozn\w*\s+prav\w*"),
+    ("výkon záložného práva", "distress",
+     r"vykon\w*\s+zal(?:ozn\w*|\.)\s*pr(?:av\w*|\.)|(?<!\w)predaj\w*\s+zaloh\w*"),
     # An auction, a court's ban on disposing of the flat, a seizure in
     # criminal proceedings: a sale may be void, or the flat may go to someone
     # else. (An auction counts from part C on: SK_VOCABULARY.part_c_only.)
     ("dražba",         "distress",    r"(?<!\w)drazb\w*|(?<!\w)drazobn\w*"),
     ("predbežné opatrenie", "distress", r"predbezn\w*\s+opatren\w*|zakaz\w*\s+naklad\w*"),
+    # What Slovak courts order since July 2016 (Civil Dispute Code) in place
+    # of a predbežné opatrenie.
+    ("neodkladné opatrenie", "distress", r"(?:neodkladn|zabezpecovac)\w*\s+opatren\w*"),
+    ("výkon rozhodnutia", "distress", r"vykon\w*\s+rozhodnut\w*"),
+    ("úpadok",         "distress",    r"(?<!\w)upad(?:ok|ku|kom|c\w*)(?!\w)"),
     ("zaistenie",      "distress",
-     r"zaisten\w*\s+(?:nehnutel\w*|majetk\w*|bytu)|trestn\w*\s+poriad\w*"),
+     r"zaisten\w*\s+(?:\w+\s+)?(?:nehnutel\w*|majetk\w*|bytu|penazn\w*|prostriedk\w*|"
+     r"narok\w*(?!\s+(?:bank|verite|zalozn)))|trestn\w*\s+poriad\w*"),
     ("vecné bremeno",  "encumbrance", r"vecn\w*\s+bremen\w*"),
     # A ban on selling or encumbering the flat ("zákaz scudzenia / prevodu /
     # zaťaženia", "obmedzenie prevodu"): the flat can't pass to you without
@@ -143,7 +150,12 @@ _COMPILED = [(label, kind, re.compile(pat)) for label, kind, pat in _RULES]
 #    restrictions on disposal, …), a part C entry no rule names no longer
 #    passes (unrecognised_entries), and one-word bank names ("Privatbanka",
 #    "SLSP") are banks: PASS verdicts and lien rejections are checked again.
-RULES_VERSION = 4
+# 5: court orders since 2016 (neodkladné / zabezpečovacie opatrenie), úpadok,
+#    výkon rozhodnutia; every entry of part C and every note under an owner in
+#    part B must be one a rule names; a second easement is read on its own; a
+#    bank named beside a private creditor clears nothing: PASS verdicts are
+#    checked again.
+RULES_VERSION = 5
 
 # Who a lien is in favour of. "v prospech" is the register's standard wording;
 # the others turn up in older entries.
@@ -257,6 +269,12 @@ _SK_ORDINAL_BEFORE_RE = re.compile(
     r"(?<![\w./])(\d{1,3})\.?\s+(?:[vzp]\s*-?\s*\d{1,6}/\d{2,4}\s*[-–]?\s*)?$")
 
 
+def _opens_between(text: str, a: int, b: int) -> bool:
+    """A new Slovak entry's ordinal and type stand in text[a:b + 1]."""
+    return bool(_SK_INLINE_ENTRY_RE.search(text, a, b)
+                or re.search(r"(?<![\w./])\d{1,3}\.?\s+$", text[a:b]))
+
+
 def _sk_next_entry(text: str, low: str, pos: int, endpos: int,
                    next_no: str | None = None) -> int:
     """Where the next Slovak entry starts in [pos, endpos), else endpos. With
@@ -352,7 +370,11 @@ def _tier(label: str, entry_text: str, holder: str) -> tuple[str, str]:
 _NAME_END = re.compile(
     r"[,;(]|\s[-–]\s|(?<!\w)ico(?!\w)|(?<!\w)nar\.|"
     r"(?<=\w{3})(?<!ing)(?<!mgr)(?<!dr)\.(?:\s|$)|"
-    r"(?<!\w)na\s+(?:byt|nebyt|nehnut|parc|pozem|stavb|podiel)"
+    r"(?<!\w)na\s+(?:byt|nebyt|nehnut|parc|pozem|stavb|podiel)|"
+    # In what capacity: "Kováč Peter ako postupník Slovenskej sporiteľne" is
+    # Kováč Peter's lien, not the bank's.
+    r"(?<!\w)ako(?!\w)|(?<!\w)(?:postupn|postupc|postupit)|(?<!\w)(?:pravn\w*\s+)?nastupc|"
+    r"(?<!\w)nastupnic"
 )
 
 
@@ -362,8 +384,55 @@ def _creditor_name(span: str, name_end: re.Pattern = _NAME_END) -> str:
     return re.sub(r"\s+", " ", name).strip(" :.-")
 
 
+# " a " inside one bank's own name, not between two creditors.
+_BANK_NAME_AND_RE = re.compile(
+    r"(zarucn\w*|cesk\w*|slovensk\w*)\s+a(?=\s+(?:rozvojov|slovensk|moravsk|cesk)\w*)")
+_CO_HOLDER_RE = re.compile(r"\s+(?:a|spolu\s+s)\s+|\s+/\s+")
+
+
 def is_bank(creditor: str, bank_re: re.Pattern = _BANK_RE) -> bool:
-    return bool(bank_re.search(fold(creditor)))
+    """The creditor is a bank — each of them, when the name joins two ("Kováč
+    Peter a Tatra banka": the private one's half is no bank lien). Whatever
+    follows " a " in lower case goes on with the same name."""
+    low = fold(creditor)
+    if not bank_re.search(low):
+        return False
+    kept = _BANK_NAME_AND_RE.sub(lambda m: m.group(1) + " " * (len(m.group()) - len(m.group(1))),
+                                 low)
+    parts, pos = [], 0
+    for m in _CO_HOLDER_RE.finditer(kept):
+        if creditor[m.end():m.end() + 1].isupper():
+            parts.append(low[pos:m.start()])
+            pos = m.end()
+    parts.append(low[pos:])
+    return all(bank_re.search(p) for p in parts if p.strip())
+
+
+# A second creditor after the first one's name ends: ", a.s. a Kováč Peter",
+# or further on, given away by a birth date ("… Bratislava a Kováč Peter, nar.").
+_NEXT_HOLDER_RE = re.compile(
+    r"[\s,]*(?:a\.\s?s\.|akciov\w*\s+spolocnost\w*)?[\s,]*(?<!\w)(?:a|spolu\s+s)\s+")
+_BORN_HOLDER_RE = re.compile(r"(?<!\w)(?:a|spolu\s+s)\s+((?:\w+\.?\s+){1,4}\w+)\s*,?\s*nar\.")
+# The claim passed on: "pohľadávka postúpená na EOS KSI Slovensko, s.r.o.".
+_ASSIGNED_RE = re.compile(r"(?<!\w)posto?up(?:en|il)\w*\s+(?:na|ve?\s+prospech|spolo?e?cnosti)\s+")
+
+
+def _other_holder(rest: str, bank_re: re.Pattern, name_end: re.Pattern) -> str:
+    """After a bank's name in its lien entry (`rest`, original text): the
+    co-creditor or the assignee named there who is no bank, or ""."""
+    low = fold(rest)
+    found = []
+    m = _NEXT_HOLDER_RE.match(low)
+    if m and rest[m.end():m.end() + 1].isupper():
+        found.append(m.end())
+    found += [m.start(1) for m in _BORN_HOLDER_RE.finditer(low)
+              if rest[m.start(1):m.start(1) + 1].isupper()]
+    found += [m.end() for m in _ASSIGNED_RE.finditer(low)]
+    for at in found:
+        name = _creditor_name(rest[at:at + _CREDITOR_SPAN], name_end)
+        if name and not is_bank(name, bank_re):
+            return name
+    return ""
 
 
 def _excerpt(text: str, start: int, length: int = 160) -> str:
@@ -399,6 +468,9 @@ class Vocabulary:
     # that one came just before it ("Vecné bremeno - právo doživotného
     # užívania" is one easement, not an easement and a lifetime right).
     absorbed_by: tuple = ()
+    # Distress words that may also tell, in part B, how the owner acquired the
+    # flat ("Titul nadobudnutia: … výkon rozhodnutia"): no hit there.
+    not_in_title: frozenset = frozenset()
 
 
 # Where part C (ťarchy — the encumbrances) starts in the report's text:
@@ -410,6 +482,39 @@ _PART_C_RE = re.compile(r"cast\s*c\s*[:.\-–]?\s*tarch|(?<!\w)c\s*[.:]\s*tarch"
 # ("Titul nadobudnutia: Rozsudok … v spore o určenie vlastníckeho práva") are
 # the case the owner won; after a note ("Poznámka", "Iné údaje") a pending one.
 _TITLE_OR_NOTE_RE = re.compile(r"titul\w*\s+nadobud\w*|(?<!\w)poznamk\w*|ine\s+udaj\w*")
+
+
+# Part B's heading, and where a note under an owner ends: the next title, the
+# next share, or the next owner ("2 Nová Mária, …", "2 [OSOBA2]").
+_PART_B_RE = re.compile(r"cast\s*b(?!\w)|(?<!\w)b\s*[.:]\s*vlastni")
+_NOTE_LABEL_RE = re.compile(r"(?<!\w)(?:poznamk\w*|ine\s+udaj\w*)(?!\w)\s*:?")
+_NOTE_END_RE = re.compile(r"titul\w*\s+nadobud|(?<!\w)spoluvlastnick\w*\s+podiel")
+_CAP = "A-ZÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ"
+_NEXT_OWNER_RE = re.compile(
+    rf"(?<![\w./])\d{{1,3}}\.?\s+(?:\[|(?:[{_CAP}][\w'’-]*\.?\s+){{1,4}}[{_CAP}][\w'’-]*\.?\s*[,(])")
+
+
+def _part_b_notes(text: str, low: str, c_at: int) -> list[tuple[int, int]]:
+    """Where each note under an owner ("Poznámka", "Iné údaje") lies in part
+    B, its label included. [] without a part B heading before `c_at`."""
+    b = _PART_B_RE.search(low, 0, c_at)
+    if not b:
+        return []
+    out, pos = [], b.end()
+    while True:
+        label = _NOTE_LABEL_RE.search(low, pos, c_at)
+        if not label:
+            return out
+        end = min([c_at] + [m.start() for m in (
+            _NOTE_END_RE.search(low, label.end(), c_at),
+            _NOTE_LABEL_RE.search(low, label.end(), c_at)) if m])
+        for owner in _NEXT_OWNER_RE.finditer(text, label.end(), end):
+            # "1 Uznesenie Okresného Súdu, …" is the note, not an owner.
+            if not _SUSPECT_RE.search(fold(owner.group())):
+                end = owner.start()
+                break
+        out.append((label.start(), end))
+        pos = max(end, label.end())
 
 
 def _in_title_of_acquisition(low: str, at: int) -> bool:
@@ -436,7 +541,39 @@ SK_VOCABULARY = Vocabulary(
     part_c_at=part_c_start,
     statutory_lien=_statutory_owners_lien,
     absorbed_by=(("doživotné užívanie", "vecné bremeno"),),
+    not_in_title=frozenset({"neodkladné opatrenie", "výkon rozhodnutia", "úpadok"}),
 )
+
+# Kinds of right a flat may carry several of, each with a tier of its own.
+_TIERED = frozenset({"vecné bremeno", "predkupné právo", "zákaz prevodu",
+                     "věcné břemeno", "předkupní právo"})
+
+
+def _new_right(text: str, low: str, v: "Vocabulary", last: tuple[int, int], start: int) -> bool:
+    """A right named again at `start`, after the same kind at `last`: another
+    entry's ("… sietí v prospech ZSE - č.z. 23/05 2 Vecné bremeno - právo
+    doživotného užívania …"), not the entry's own back-reference ("… podľa
+    zmluvy o zriadení vecného bremena")."""
+    if v.entry_no_re.search(low, last[0], start):
+        return True
+    between = low[last[1]:start]
+    if len(re.findall(r"[^\W\d_]{3,}", between)) == 0:
+        return False                      # "Vecné bremeno: Vecné bremeno - …"
+    refers = bool(v.reference_before.search(low[max(last[1], start - 40):start])
+                  or re.search(r"zodpoved\w*\s+$", between))
+    if not refers:
+        return text[start].isupper()
+    if v.reference_needs_same_entry:
+        return False
+    # "2 Zmluva o zriadení vecného bremena - …" opens an entry; "Hlavná 7
+    # Zmluva …" does not: its ordinal is the entry's own or the next one.
+    own = _SK_ORDINAL_BEFORE_RE.search(low, max(0, last[0] - 30), last[0])
+    for rx, src in ((_SK_LINE_ENTRY_RE, text), (_SK_INLINE_ENTRY_RE, text)):
+        for m in rx.finditer(src, last[1], start):
+            k = int(re.match(r"\s*(\d{1,3})", m.group()).group(1))
+            if own is None or k in (int(own.group(1)), int(own.group(1)) + 1):
+                return True
+    return False
 
 
 def screen_lv(lv_text, vocabulary: Vocabulary | None = None) -> list[dict]:
@@ -452,55 +589,95 @@ def screen_lv(lv_text, vocabulary: Vocabulary | None = None) -> list[dict]:
     low = fold(text)
 
     c_at = v.part_c_at(text) if v.part_c_only and v.part_c_at else None
+    # A note under an owner in part B burdens the flat as part C does.
+    notes = _part_b_notes(text, low, c_at) if c_at else []
     hits = sorted(
         (m.start(), m.end(), label, kind)
         for label, kind, rx in v.rules
         for m in rx.finditer(low)
         if c_at is None or m.start() >= c_at
+        or any(a <= m.start() < b for a, b in notes)
         or (label not in v.part_c_only and rx not in v.part_c_only
-            and not (_OWNERSHIP_RULING_RE.search(m.group())
+            and not ((label in v.not_in_title or _OWNERSHIP_RULING_RE.search(m.group()))
                      and _in_title_of_acquisition(low, m.start())))
     )
     entries: list[dict] = []
     last_lien_at = None
+    last_lien_end = 0
     last_seen: dict[str, int] = {}
+    last_end = 0
+    tier_of: dict[str, str] = {}
     for i, (start, end, label, kind) in enumerate(hits):
         if kind != "lien":
             # "Exekúcia EX 55/2021, exekučné záložné právo …" is one entry,
             # not two exekúcie; "Vecné bremeno … podľa zmluvy o zriadení
             # vecného bremena" is one easement. Two easements are two
             # entries, each with its own number ("V 512/2019") in between.
-            if label in last_seen:
-                gap = start - last_seen[label]
-                if (gap <= 120 if kind == "distress" else
-                        gap <= _ENTRY_SPAN
-                        and not v.entry_no_re.search(low, last_seen[label], start)):
+            again = label in last_seen
+            if again:
+                gap = start - last_seen[label][0]
+                if kind == "distress" and gap <= 120:
                     continue
+                again = (kind != "distress" and gap <= _ENTRY_SPAN
+                         and not (_new_right(text, low, v, last_seen[label], start)
+                                  if label in _TIERED else
+                                  v.entry_no_re.search(low, last_seen[label][0], start)))
             absorber = dict(v.absorbed_by).get(label)
-            if (absorber in last_seen and start - last_seen[absorber] <= _ENTRY_SPAN
-                    and not v.entry_no_re.search(low, last_seen[absorber], start)):
+            # Part of the easement before it — only if that one was read as
+            # the lifetime right it is.
+            if (absorber in last_seen and start - last_seen[absorber][0] <= _ENTRY_SPAN
+                    and tier_of.get(absorber) == "hard"
+                    and not v.entry_no_re.search(low, last_seen[absorber][0], start)):
                 continue
-            last_seen[label] = start
             entry = {"flag": label, "kind": kind, "blocking": True, "tier": "hard",
                      "creditor": None, "note": None, "excerpt": _excerpt(text, start),
                      "at": start}
             if kind == "encumbrance":
                 # The entry runs to the next entry's number or another kind
                 # of hit, so another entry's wording can't soften this one.
-                nxt = next((h[0] for h in hits[i + 1:] if h[2] != label), len(low))
+                nxt = next((h[0] for h in hits[i + 1:] if h[2] != label
+                            or (label in _TIERED and h[0] - start <= _ENTRY_SPAN
+                                and _new_right(text, low, v, (start, end), h[0]))), len(low))
+                absorbed = dict(v.absorbed_by)
+                first = next((h for h in hits[i + 1:] if h[0] == nxt), None)
+                if first and absorbed.get(first[2]) == label and not v.entry_no_re.search(
+                        low, end, first[0]) and not _opens_between(text, end, first[0]):
+                    # "Vecné bremeno - právo doživotného užívania": its own words.
+                    nxt = first[1]
                 entry_end = min(nxt, end + _ENTRY_SPAN)
                 nxt_entry = v.entry_no_re.search(low, end, entry_end)
                 if nxt_entry:
                     entry_end = nxt_entry.start()
+                own_text = low[start:entry_end]
                 holder = _holder(text, low, end, entry_end, v)
-                entry["tier"], entry["note"] = v.tier(label, low[start:entry_end], holder)
+                entry["tier"], entry["note"] = v.tier(label, own_text, holder)
                 entry["creditor"] = holder or None
                 entry["blocking"] = entry["tier"] == "hard" or LV_SOFT_FLAGS_REJECT
+                if again and not (
+                        # Named again in the same entry: nothing new, unless
+                        # it says what the first mention did not — a lifetime
+                        # right, or a holder of its own that makes it hard.
+                        label in _TIERED and entry["tier"] == "hard"
+                        and tier_of.get(label) == "soft"
+                        and (_PERSONAL_USE_RE.search(own_text)
+                             or (holder and not v.reference_before.search(
+                                 low[max(last_end, start - 40):start])))):
+                    continue
+            last_seen[label] = (start, end)
+            last_end = end
+            tier_of[label] = entry["tier"]
             entries.append(entry)
             continue
         # "exekučné záložné právo" is the exekúcia's own lien — the distress
-        # hit right before it already blocks.
-        if v.distress_lien_prefix in low[max(0, start - 25):start]:
+        # hit right before it already blocks. So does the Czech "výkon
+        # zástavního práva", whose lien is no second entry.
+        if (v.distress_lien_prefix in low[max(0, start - 25):start]
+                or (v.reference_needs_same_entry
+                    and re.search(r"(?<!\w)vykon\w*\s+$", low[max(0, start - 15):start]))):
+            continue
+        # Inside the entry type just read ("Závazek neumožnit zápis nového
+        # zástavního práva").
+        if start < last_lien_end:
             continue
         nxt = hits[i + 1][0] if i + 1 < len(hits) else len(low)
         window_end = min(nxt, end + _MARKER_SPAN)
@@ -643,7 +820,21 @@ def screen_lv(lv_text, vocabulary: Vocabulary | None = None) -> list[dict]:
             creditor = text[end:window_end]
         creditor = _creditor_name(creditor, v.name_end)
         bank = is_bank(creditor, v.bank_re)
+        if bank and marker is not None:
+            # A co-creditor or an assignee named after the bank, in this entry.
+            name_at = text.find(creditor.split()[0], c_start) if creditor else c_start
+            stop = min(nxt if nxt > c_start else len(low), c_start + _ENTRY_SPAN)
+            sep = (v.entry_no_re.search(low, c_start, stop))
+            if sep:
+                stop = sep.start()
+            rest = text[c_start:stop]
+            cut = v.name_end.search(fold(rest[max(0, name_at - c_start):]))
+            other = (_other_holder(rest[max(0, name_at - c_start) + cut.start():], v.bank_re,
+                                   v.name_end) if cut else "")
+            if other:
+                bank, creditor = False, f"{creditor} / {other}"
         last_lien_at = start
+        last_lien_end = end
         entry = {"flag": label, "kind": kind, "blocking": not bank,
                  "tier": "hard" if not bank else None,
                  "creditor": creditor or None, "note": None,
@@ -678,19 +869,25 @@ def _holder(text: str, low: str, end: int, entry_end: int,
 
 
 # ── The safety net: an entry no rule names ───────────────────────────────────
-# Words that announce a right, a restriction, a note or proceedings. In part C
-# each of them should sit in an entry one of the rules names; one that doesn't
-# belongs to a kind of entry this screen doesn't know, so the title can't be
-# called clean on the screen's word alone (modules/debt_bot.check_flat_lv).
+# Part C, and each note under an owner in part B, is cut into pieces — at a
+# section label, a register number, an ordinal, a sentence — and every piece
+# must hold an entry one of the rules names, go on with the one before it, or
+# say nothing (its labels, "Bez zápisu", a report's footer, a name or address
+# change). Anything else is a kind of entry this screen doesn't know, so the
+# title can't be called clean on the screen's word alone
+# (modules/debt_bot.check_flat_lv).
+#
+# Words that announce a right, a restriction or proceedings: in a recognised
+# entry's own piece too, each must be near the words its rule knows.
 _GENERIC_BURDEN_RE = re.compile(
-    r"(?<!\w)prav[oa](?!\w)|(?<!\w)zakaz\w*|(?<!\w)obmedzen\w*|(?<!\w)poznamk\w*|"
+    r"(?<!\w)prav[oa](?!\w)|(?<!\w)zakaz\w*|(?<!\w)obmedzen\w*|"
     r"(?<!\w)konan\w*|(?<!\w)spor(?:u|y|e|om|ov|och|n\w*)?(?!\w)|"
     r"(?<!\w)najom\w*|(?<!\w)bremen\w*")
-# The ones that only label or describe an entry ("Poznámka: Exekučný príkaz …",
-# "právo zodpovedajúce vecnému bremenu") may come just before the words a
-# rule knows. A ban, a restriction, a lease, a dispute or proceedings must be
-# named by a rule itself, or follow one in its entry.
-_LABEL_WORD_RE = re.compile(r"prav[oa]|poznamk\w*|bremen\w*")
+# The ones that only label or describe an entry ("právo zodpovedajúce vecnému
+# bremenu") may come just before the words a rule knows. A ban, a restriction,
+# a lease, a dispute or proceedings must be named by a rule itself, or follow
+# one in its entry.
+_LABEL_WORD_RE = re.compile(r"prav[oa]|bremen\w*")
 # "Poznámka: Bez zápisu", "Poznámky: žiadne" — the section is empty.
 _NO_ENTRY_AFTER_RE = re.compile(
     r"\w*\s*[:\-–]?\s*(?:bez\s+(?:zapisu|zapisov|tiarch|poznam\w*|udajov)|ziadn\w*)")
@@ -704,20 +901,237 @@ _EXPLAINED_AFTER = 300     # … and run this far after them, or to the next ent
 _SECTION_RE = re.compile(r"(?<!\w)(?:ine\s+udaje|poznamk\w*)\s*:")
 _ORDINAL_ENTRY_RE = re.compile(r"(?<![\w./,])\d{1,3}\.?\s+(?=[A-ZÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ][a-záäčďéíĺľňóôŕšťúýž])")
 
+# A bare "ČASŤ C" opens it too (debt_bot takes such a text for an LV).
+_PART_C_BARE_RE = re.compile(r"(?<!\w)cast\s*c(?!\w)")
+
+# Words of a court order, a dispute, a seizure: never part of an ordinary lien
+# or easement, so an entry holding one is unknown even beside words a rule
+# knows — unless a distress rule already blocks on it.
+_COURT_WORDS = (r"uznesen|neplatn|nesmie(?!\w)|zdrzat|vydrzan|napadnut|zadrzan|neopravnen|"
+                r"nariaden\w*(?!\s+vlad)|vyzv\w*\s+sud|rozsud|zalobc|trestn|konfisk|prepadnut")
+_COURT_RE = re.compile(rf"(?<!\w)(?:{_COURT_WORDS})")
+# … and words that make a piece no continuation of the entry before it.
+_SUSPECT_RE = re.compile(
+    rf"(?<!\w)(?:{_COURT_WORDS}|sud(?!\w)|sud(?:u|om|e|n\w*)(?!\w)|rozhodnut|prikaz|upovedomen|"
+    r"oznamen|zaist|blok|zabran|nemoze|nemozno|povinny(?!\w)|dedic|poruc|likvid|"
+    r"vymah|vymoz|danov|coln|sankc|pokut|suhlas|vyhrad|stavebn\w*\s+uzaver|"
+    r"zakaz|obmedz|konan|spor|najom|najm|predaj|prevod(?!\w*\s+vlastnict)|scudz|zatazen|"
+    r"drzb|hrozb|odporuj|zruseni|odstupen|vypoved|vratk|naruse|podozr|policaj|prokurat|"
+    r"spravc|exek|insolv|konkurz|zaloz|zaloh|plomb)")
+
+# What a piece may hold and still say nothing. Folded text.
+_SILENT_RES = tuple(re.compile(p) for p in (
+    # A lender's or a utility's own register entry, not a court's order.
+    r"(?:zapisan\w*\s+)?(?:v\s+)?(?<!\w)(?:obchodn\w*\s+registr\w*|or)\s+(?:(?:okresn|mestsk|krajsk)\w*\s+)?"
+    r"sud\w*(?:\s+[a-z]+(?:\s+i{1,3}v?)?)?(?:\s*,?\s*oddiel\w*\s*:?\s*\w+)?(?:\s*,?\s*vlozk\w*\s*(?:c\.|cislo)?\s*:?\s*[\d/a-z]+)?",
+    r"bez\s+(?:zapis\w*|tiarch|tarch|poznam\w*|udajov|obmedzen\w*)|(?<!\w)ziadn\w*(?:\s+(?:tarch|zapis|poznam|udaj)\w*)?|"
+    r"(?:nie\s+su|neevid\w*|neviazn\w*|nie\s+je)\s+(?:(?:evidovan|zapisan|na\s+nehnutel)\w*\s*)*"
+    r"(?:(?:ziadn|tarch|zapis|poznam)\w*\s*)+(?:(?:evidovan|zapisan)\w*)?|(?<!\w)neviazn\w*",
+    r"(?<!\w)(?:ine\s+udaj\w*|poznamk\w*|tarch\w*|obsah(?!\w)|por\w*\.?\s*c(?:\.|is\w*)|cast\s*[a-e](?!\w))",
+    r"ucastnik\w*\s+pravn\w*\s+vztah\w*|(?:k\s+)?vlastnik\w*\s*(?:por\w*\.?\s*)?(?:c\.|cislo)?\s*:?\s*\d+(?!\w)",
+    r"(?<!\w)(?:(?:k|ku|na|pre)\s+)?(?:nehnutelnost\w*|byt(?:u|y|om|ov)?(?!\w)|nebytov\w*\s+priestor\w*|garaz\w*|pivnic\w*)",
+    r"spoluvlastnick\w*\s+podiel\w*|podiel\w*|spolocn\w*\s+(?:cast|zariaden)\w*|prislusenstv\w*|pozemk\w*|"
+    r"parc\w*|(?<!\w)dom(?:u|e|och)?(?!\w)|bytov\w*\s+dom\w*|supisn\w*\s+cisl\w*|vchod\w*|poschod\w*|registr\w*\s+[\"„]?c",
+    # Its deed and its dates.
+    r"zmluv\w*\s+o\s+(?:\w+\s+){0,2}?(?:uver|hypotek|pozick)\w*|(?:uverov|hypotekarn)\w*\s+zmluv\w*|"
+    r"(?<!\w)zmluv\w*(?=\s*(?:[,.;]|c\.|cislo|zo\s+dna|\d|$))|zo\s+dna|dna(?!\w)|"
+    r"vklad\w*\s+(?:povolen\w*|vlozen\w*)|povolen\w*(?=\s+(?:dna|\d))|pravn\w*\s+ucink\w*|zapisan\w*|cisl\w*\s+zmen\w*|"
+    r"(?<!\w)cisl\w*|(?<!\w)c\.\s*z\.|pod(?!\w)|sp\.\s*zn\.|ico(?!\w)|psc(?!\w)",
+    # The report's own footer and header.
+    r"udaj\w*\s+(?:su\s+)?(?:platn|aktualn)\w*\s+k(?:u)?(?!\w)(?:\s+dnu)?|informativn\w*\s+vypis\w*|"
+    r"vypis\w*\s+z\s+list\w*\s+vlastnict\w*|vypis\w*\s+(?:je\s+)?(?:nie\s+je\s+pouziteln|nepouziteln|ne?pouziteln)\w*"
+    r"(?:\s+na\s+pravn\w*\s+ukon\w*)?|(?:vytvoren\w*\s+cez\s+)?katastraln\w*\s+portal\w*|"
+    r"(?:datum\w*|cas\w*)\s+(?:a\s+(?:cas|hodina)\s+)?(?:vyhotoven|aktualizac|tlac)\w*|aktualizac\w*(?=\s+katastraln)|"
+    r"stran[ay](?=\s*\d)|koniec\s+(?:vypisu|listu\s+vlastnictva)|vyhotoven\w*|"
+    r"(?:okresn\w*\s+urad\w*|sprav[ay]\s+katastra)(?:\s+[a-z]+){0,3}?(?:\s*,?\s*katastraln\w*\s+odbor\w*)|"
+    r"urad\w*\s+geodezie\s*,?\s*kartografie\s+a\s+katastra(?:\s+slovenskej\s+republiky)?|"
+    r"list\w*\s+vlastnictva(?=\s*(?:c\.|\d|$))",
+))
+# Notes that only keep the register tidy: a name, an address, a survey, a
+# house number. The rest of such a note may be names and these fillers.
+_TIDY_RE = re.compile(
+    r"zmen\w*\s+(?:udajov\s+o\s+)?(?:priezvisk|mena|men(?!\w)|adres|(?:trval\w*\s+)?(?:pobyt|bydlisk)|"
+    r"nazv|obchodn\w*\s+(?:mena|nazv)|sidl|rodinn\w*\s+stav|druhu\s+pozemk|vymer|supisn)\w*|"
+    r"oprav\w*\s+(?:vymer|priezvisk|mena|adres|rodn\w*\s+cisl|datumu\s+narod|supisn\w*\s+cisl|parceln\w*\s+cisl|"
+    r"pisarsk\w*\s+chyb)\w*|"
+    r"(?:zapis\w*\s+)?geometrick\w*\s+plan\w*|(?<!\w)g\.?\s?p\.?(?=\s*c?\.?\s*\d)|"
+    r"(?:zapis\w*\s+)?kolaudacn\w*\s+rozhodnut\w*|(?:rozhodnut\w*|oznamen\w*|potvrden\w*|zapis\w*)\s+o\s+"
+    r"(?:urcen|pridelen|zmen)\w*\s+supisn\w*\s+cisl\w*|premenovan\w*\s+ulic\w*")
+_TIDY_FILLER_RE = re.compile(
+    r"(?<!\w)(?:ziadost\w*|zapis\w*|oznamen\w*|na(?!\w)|podla|vlastnik\w*|ulic\w*|sobasn\w*|rodn\w*|matri\w*|"
+    r"list\w*|obec\w*|obce|mest\w*|povodn\w*|nov\w*|cisl\w*|bytov\w*|dom\w*|supisn\w*)")
+# How the words after a register number or an address go on with their entry,
+# in a report printed in capitals too.
+_GOES_ON_RE = re.compile(
+    r"\W*(?:na\s+zabezpecen|na\s+zaklade|na\s+byt|na\s+nehnutel|na\s+pozem|na\s+parc|podla|v\s+zmysle|zo\s+dna|"
+    r"v\s+prospech|pre(?!\w)|vo?\s+vysk|v\s+sum|spolu\s+s|zriaden|uzavret|uzatvoren|k\s+byt|k\s+nehnutel|"
+    r"s\s+prislusen|pravoplatn|vklad|zapisan|a\s)")
+_LETTERS_RE = re.compile(r"[^\W\d_]{3,}")
+_SMALL_WORDS = frozenset("dna pod pre zak zakona ust par rok roku sro spol slovensko slovenska republika "
+                         "podla prospech".split())
+
+# Where a piece ends: after a register number ("V 12346/2015", "č.z. 23/05"),
+# at an ordinal and a capital, after a sentence, at a line that opens with a
+# capital.
+_REG_NO_RE = re.compile(
+    r"(?<!\w)(?:[VZPR]{1,3}\s*(?:č\.)?\s*[-:]?\s*|č\.\s?z\.\s*:?\s*)\d{1,6}/\d{2,4}(?![\d/])")
+_PIECE_ORDINAL_RE = re.compile(rf"(?<![\w./])\d{{1,3}}\.?\s+(?=[{_CAP}])(?!(?:EUR|SKK|S[Kk])(?!\w))")
+_SENTENCE_RE = re.compile(rf"(?:(?<=\w{{5}})|(?<=\d{{4}})|(?<=\)))[.;]\s+(?=[{_CAP}])")
+_NEW_LINE_RE = re.compile(rf"(?<![,:\-–])[ \t]*\n\s*(?=[{_CAP}\d])")
+
+
+_TOWNS: frozenset | None = None
+
+
+def _towns() -> frozenset:
+    """Every Slovak municipality, and the seats of the foreign banks: an
+    address runs on over its house number ("Hodžovo námestie 3 Bratislava")."""
+    global _TOWNS
+    if _TOWNS is None:
+        from engine.regional_prices import _municipality_index
+        _TOWNS = frozenset(_municipality_index()["names"]) | {
+            "bratislava", "kosice", "praha", "brno", "wien", "vieden", "london",
+            "dublin", "luxembourg", "luxemburg", "amsterdam", "frankfurt", "budapest"}
+    return _TOWNS
+
+
+def _after_town(low: str) -> int:
+    """Where the text goes on after the town it opens with; 0 when it opens
+    with none ("Zálohy na …" is no town although a village is called so)."""
+    lead = re.match(r"\W*", low).end()
+    words = list(re.finditer(r"[^\W\d_]+", low[lead:lead + 60]))[:4]
+    towns = _towns()
+    for n in range(len(words), 0, -1):
+        end = lead + words[n - 1].end()
+        if re.sub(r"\s+", " ", low[lead:end]) in towns:
+            m = re.match(r"(?:\s*[-–]\s*[a-z]+(?:\s+[a-z]+)?|\s+(?:i{1,3}v?|iv|v)(?!\w)|\s*\d{1,2}(?!\w))?"
+                         r"(?=\s*(?:[,.;()\-–]|$|ico(?!\w)|sr(?!\w)|slovensk|psc(?!\w)|\d))", low[end:])
+            if m:
+                end += m.end()
+                return end + re.match(r"(?:[\s,:;.\-–\d]|(?:ico|psc|sr|slovensko|slovensk\w*\s+republik\w*)"
+                                      r"(?!\w))*", low[end:]).end()
+            if _GOES_ON_RE.match(low, end):
+                return end
+    return 0
+
+
+def _silent(text: str, low: str) -> bool:
+    """A piece's text says nothing about a burden."""
+    def blank(rx, t):
+        return rx.sub(lambda m: " " * len(m.group()), t)
+    rest = blank(_TIDY_RE, low)
+    tidy = rest != low
+    for rx in _SILENT_RES + ((_TIDY_FILLER_RE,) if tidy else ()):
+        rest = blank(rx, rest)
+    left = [m for m in _LETTERS_RE.finditer(rest) if m.group() not in _SMALL_WORDS]
+    if tidy:
+        # What is left of a name or address change may be names and places.
+        return not _SUSPECT_RE.search(rest) and all(text[m.start()].isupper() for m in left)
+    return not left
+
+
+def _pieces(text: str, low: str, start: int, stop: int) -> list[tuple[int, int, bool, bool]]:
+    """(from, to, opens a section, follows a register number) of each piece
+    of text[start:stop]."""
+    cuts = {start: (False, False)}
+    for m in _NOTE_LABEL_RE.finditer(low, start, stop):
+        # The section's label, not "poznámka" in a sentence.
+        if text[m.start()].isupper() or m.group().endswith(":"):
+            cuts[m.start()] = (True, False)
+    for m in _REG_NO_RE.finditer(text, start, stop):
+        cuts.setdefault(m.end(), (False, True))
+    for rx in (_PIECE_ORDINAL_RE, _SENTENCE_RE, _NEW_LINE_RE):
+        for m in rx.finditer(text, start, stop):
+            cuts.setdefault(m.end(), (False, False))
+    at = sorted(cuts)
+    return [(a, b, *cuts[a]) for a, b in zip(at, at[1:] + [stop]) if a < b]
+
+
+def _someone_else(piece: str, plow: str, v: Vocabulary, skip: int) -> bool:
+    """A bank lien's text goes on to someone's use of the flat, or to a holder
+    who is no bank — past its own creditor, the first `skip`."""
+    return bool(_PERSONAL_USE_RE.search(plow)) or any(
+        not is_bank(_creditor_name(piece[m.end():m.end() + _CREDITOR_SPAN], v.name_end), v.bank_re)
+        for m in list(_CREDITOR_MARKERS[0].finditer(plow))[skip:])
+
+
+def _unknown_pieces(text: str, low: str, start: int, stop: int,
+                    v: Vocabulary) -> list[tuple[int, int]]:
+    """(where its words start, where it ends) of each piece no rule names."""
+    hits = sorted((m.start(), m.end(), label, kind) for label, kind, rx in v.rules
+                  for m in rx.finditer(low, start, stop))
+    # known: an entry already dealt with goes on; lien: it is a lien's.
+    out, known, lien = [], False, False
+    for a, b, section, after_no in _pieces(text, low, start, stop):
+        if section:
+            known = False
+        piece, plow = text[a:b], low[a:b]
+        letter = re.search(r"[^\W\d_]", re.sub(r"^\W*(?:poznamk\w*|ine\s+udaj\w*)", lambda m: " " * len(m.group()),
+                                             plow))
+        inside = [h for h in hits if a <= h[0] < b]
+        if inside:
+            known = True
+            if any(h[3] == "distress" for h in inside):
+                continue
+            rest = _SILENT_RES[0].sub(" ", plow)
+            # Proceedings with nothing of the cadastre's own (a návrh na
+            # vklad, a V number) are some court's or office's.
+            pending = (all(h[2] == "prebiehajúce konanie" for h in inside)
+                       and not re.search(r"vklad|katastr|(?<!\w)v\s*-?\s*\d+/\d{2,4}",
+                                         plow))
+            lien = all(h[3] == "lien" for h in inside)
+            beside = lien and _someone_else(piece, plow, v, 1)
+            if _COURT_RE.search(rest) or pending or beside:
+                out.append((a + (letter.start() if letter else 0), b))
+            continue
+        if letter is None or _silent(piece, plow):
+            continue
+        suspect = _SUSPECT_RE.search(_SILENT_RES[0].sub(" ", plow))
+        if known and not suspect and not (lien and _someone_else(piece, plow, v, 0)):
+            town = _after_town(plow)
+            rest = re.search(r"[^\W\d_]", piece[town:]) if town else None
+            # A "P 5/2024" is a poznámka's own number: its words are a note.
+            note = after_no and re.search(r"(?<!\w)P\s*-?\s*\d+/\d+$", text[max(start, a - 16):a])
+            if ((piece[letter.start()].islower() and not note) or _GOES_ON_RE.match(plow)
+                    or (town and (rest is None or rest.group().islower()
+                                  or _silent(piece[town:], plow[town:])))
+                    or (after_no and (is_bank(_creditor_name(piece[:_CREDITOR_SPAN], v.name_end),
+                                              v.bank_re)))):
+                continue
+        known, lien = True, False
+        out.append((a + letter.start(), b))
+    return out
+
 
 def _unknown_at(text: str, low: str, v: Vocabulary) -> tuple[int | None, list[int]]:
-    """(where part C's text starts, where each unrecognised entry's telling
-    word is) — (None, []) without a part C heading."""
-    heading = _PART_C_RE.search(low)
+    """(where part C's text starts, where each unrecognised entry's text is,
+    part B's notes included) — (None, []) without a part C heading."""
+    heading = _PART_C_RE.search(low) or _PART_C_BARE_RE.search(low)
     if not heading:
         return None, []
     start = heading.end()
+    out = []
+    for a, b in _part_b_notes(text, low, heading.start()) + [(start, len(text))]:
+        out += _unknown_in(text, low, a, b, v)
+    # "Vlastník nesmie nehnuteľnosť scudziť" with no label in front of it.
+    b_at = _PART_B_RE.search(low, 0, heading.start())
+    for m in _BAN_ON_OWNER_RE.finditer(low, b_at.end(), heading.start()) if b_at else ():
+        if not _in_title_of_acquisition(low, m.start()) \
+                and not any(a <= m.start() < a + _UNKNOWN_SPAN for a in out):
+            out.append(m.start())
+    return start, sorted(out)
+
+
+_BAN_ON_OWNER_RE = re.compile(r"(?<!\w)(?:vlastnik\w*\s+(?:nesmie|nemoze|je\s+povinn)|zdrzat\s+sa)(?!\w)")
+
+
+def _unknown_in(text: str, low: str, start: int, stop: int, v: Vocabulary) -> list[int]:
     # Where each recognised entry's own text may lie: from a little before
     # the rule's words (never past the entry number that opens it) to the
     # next entry's heading.
     zones, before = [], []
     for _label, _kind, rx in v.rules:
-        for m in rx.finditer(low, start):
+        for m in rx.finditer(low, start, stop):
             # The words just before a rule's own may label its entry — never
             # past the start of that entry (a register number, an ordinal and
             # a capital, a new section).
@@ -726,20 +1140,25 @@ def _unknown_at(text: str, low: str, v: Vocabulary) -> tuple[int | None, list[in
                 a = n.end()
             opens = [h.start() for rx_h, src in ((_SK_ENTRY_HEAD_RE, low), (_SECTION_RE, low),
                                                   (_ORDINAL_ENTRY_RE, text))
-                     for h in rx_h.finditer(src, a, m.end()) if h.start() <= m.start()]
+                     for h in rx_h.finditer(src, a, m.end()) if h.start() <= m.start()
+                     and not (rx_h is _ORDINAL_ENTRY_RE and _after_town(low[h.end():h.end() + 90]))]
             a = max(opens, default=a)
             before.append((a, m.start()))
             a = m.start()
-            b = min(len(low), m.end() + _EXPLAINED_AFTER)
+            b = min(stop, m.end() + _EXPLAINED_AFTER)
             heads = [h.start() for h in (_SK_ENTRY_HEAD_RE.search(low, m.end(), b),
                                          _SK_NEW_ENTRY_RE.search(text, m.end(), b),
                                          _SECTION_RE.search(low, m.end(), b),
-                                         _ORDINAL_ENTRY_RE.search(text, m.end(), b)) if h]
+                                         # "Čulenova 6 Bratislava" is an address.
+                                         next((h for h in _ORDINAL_ENTRY_RE.finditer(text, m.end(), b)
+                                               if not _after_town(low[h.end():h.end() + 90])), None)) if h]
             zones.append((a, min(heads, default=b)))
-    out, reported_to = [], -1
-    for g in _GENERIC_BURDEN_RE.finditer(low, start):
+    pieces = _unknown_pieces(text, low, start, stop, v)
+    out, reported_to = [a for a, _ in pieces], -1
+    for g in _GENERIC_BURDEN_RE.finditer(low, start, stop):
         at = g.start()
-        if at < reported_to or any(a <= at < b for a, b in zones):
+        if (at < reported_to or any(a <= at < b for a, b in zones)
+                or any(a <= at < max(b, a + _UNKNOWN_SPAN) for a, b in pieces)):
             continue
         if _LABEL_WORD_RE.fullmatch(g.group()) and any(a <= at < b for a, b in before):
             continue
@@ -747,20 +1166,19 @@ def _unknown_at(text: str, low: str, v: Vocabulary) -> tuple[int | None, list[in
             continue
         reported_to = at + _UNKNOWN_SPAN
         out.append(at)
-    return start, out
+    return sorted(out)
 
 
 _UNKNOWN_SPAN = 90      # how much of an unrecognised entry is quoted
 
 
 def unrecognised_entries(lv_text, vocabulary: Vocabulary | None = None) -> list[str]:
-    """Excerpts of part C that announce a right, a restriction, a note or
-    proceedings which none of the rules names — a kind of entry this screen
-    doesn't know. Empty when every such word sits in a recognised entry, and
-    when the text has no part C heading to read from (check_flat_lv handles
-    that case itself)."""
+    """Excerpts of the entries of part C, and of the notes under an owner in
+    part B, that none of the rules names — kinds of entry this screen doesn't
+    know. Empty when every entry is recognised, and when the text has no part
+    C heading to read from (check_flat_lv handles that case itself)."""
     text = str(lv_text or "")
-    start, found = _unknown_at(text, fold(text), vocabulary or SK_VOCABULARY)
+    _, found = _unknown_at(text, fold(text), vocabulary or SK_VOCABULARY)
     return [re.sub(r"\s+", " ", text[at:at + _UNKNOWN_SPAN]).strip(" .:-–")
             for at in found]
 
@@ -768,8 +1186,9 @@ def unrecognised_entries(lv_text, vocabulary: Vocabulary | None = None) -> list[
 def part_c_marks(lv_text, vocabulary: Vocabulary | None = None) -> list[tuple[str, str]]:
     """Part C of an LV as (text, mark) pieces for the dashboard's "Read part
     C": mark is "hard" (blocks), "soft" (flagged), "bank" (an ordinary bank
-    lien), "unknown" (an entry no rule names) or "" (plain text). [] when the
-    text has no part C heading."""
+    lien), "unknown" (an entry no rule names) or "" (plain text). A note under
+    an owner in part B that holds any of these comes first. [] when the text
+    has no part C heading."""
     v = vocabulary or SK_VOCABULARY
     text = str(lv_text or "")
     low = fold(text)
@@ -778,24 +1197,33 @@ def part_c_marks(lv_text, vocabulary: Vocabulary | None = None) -> list[tuple[st
         return []
     spans = []
     for e in screen_lv(text, v):
-        if e.get("at") is None or e["at"] < start:
+        if e.get("at") is None:
             continue
         mark = ("hard" if e["blocking"] else "soft" if e.get("tier") == "soft" else "bank")
         spans.append((e["at"], e["at"] + 60, mark))
     spans += [(at, at + _UNKNOWN_SPAN, "unknown") for at in _unknown_at(text, low, v)[1]]
     spans.sort()
+    pieces = []
+    for a, b in _part_b_notes(text, low, start):
+        inside = [s for s in spans if a <= s[0] < b]
+        if inside:
+            pieces += _marked(text, a, b, inside) + [("\n", "")]
+    return pieces + _marked(text, start, len(text), [s for s in spans if s[0] >= start])
+
+
+def _marked(text: str, start: int, stop: int, spans: list) -> list[tuple[str, str]]:
     pieces, pos = [], start
     for i, (a, b, mark) in enumerate(spans):
         if a < pos:
             continue
         # A mark never runs into the next entry's.
-        b = min(b, len(text), *(n[0] for n in spans[i + 1:i + 2]))
+        b = min(b, stop, *(n[0] for n in spans[i + 1:i + 2]))
         if a > pos:
             pieces.append((text[pos:a], ""))
         pieces.append((text[a:b], mark))
         pos = b
-    if pos < len(text):
-        pieces.append((text[pos:], ""))
+    if pos < stop:
+        pieces.append((text[pos:stop], ""))
     return pieces
 
 

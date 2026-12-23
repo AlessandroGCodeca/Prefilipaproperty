@@ -132,14 +132,16 @@ def check_flat_lv(area, lv_no, refresh: bool = False) -> dict:
                 f"LV {lv_no}: the cadastre's answer has no part C ('ČASŤ C: ŤARCHY') — "
                 f"not a readable LV (an error or maintenance page?), so its "
                 f"encumbrances weren't read.")
-        # Nothing the rules know blocks — but part C may hold an entry worded
+        # Nothing the rules know blocks — but part C, or a note under an owner
+        # in part B, may hold an entry worded
         # in a way no rule names. The screen can't call that clean: Claude
         # reads it when a key is set (_decide_lv), otherwise you do.
         unknown = unrecognised_entries(text)
         if unknown:
             shown = "; ".join(f"“{u[:70]}”" for u in unknown[:3])
             return _unverified(
-                f"LV {lv_no}: nothing the screen knows blocks, but part C holds "
+                f"LV {lv_no}: nothing the screen knows blocks, but part C (or a note under "
+                f"an owner in part B) holds "
                 f"{len(unknown)} entr{'y' if len(unknown) == 1 else 'ies'} it has no rule "
                 f"for ({shown}) — read part C before relying on this title.",
                 raw=text, unknown_entries=unknown,
@@ -308,6 +310,16 @@ def _wants_claude(api_result: dict) -> bool:
         api_result.get("status") == "UNVERIFIED" and not unknown)
 
 
+def _not_sent(entries: list, raw: str, market: str) -> bool:
+    """One of the deed's unknown entries is missing from the text Claude was
+    sent (parts A and B of a long deed are shortened)."""
+    def flat(t):
+        return re.sub(r"\s+", " ", t)
+    whole = flat(raw)
+    sent = flat(lv_text_for_claude(raw, market=market)[0])
+    return any(e in whole and e not in sent for e in entries)
+
+
 _ASK = object()          # _decide_lv: no read given, ask Claude now
 
 
@@ -383,6 +395,9 @@ def _decide_lv(api_result: dict, analysis=_ASK) -> dict:
         })
     elif unknown and not saw_whole_lv:
         # Claude may not have seen the entry the screen has no rule for.
+        return api_result
+    elif unknown and _not_sent(unknown, str(raw), "cz" if cz else "sk"):
+        # A note under an owner, in the part B that a long deed is sent without.
         return api_result
     else:
         decided.update({

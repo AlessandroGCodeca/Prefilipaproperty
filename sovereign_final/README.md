@@ -657,17 +657,19 @@ expropriation, and restructuring / debt relief. A bank is one whose name ends
 in "-banka" / "-bank" too (Privatbanka, Volksbank, Sberbank) or SLSP / PSS /
 SZRB.
 
-**An entry the screen has no rule for no longer passes.** Part C is read for
-words that announce a right, a ban, a restriction, a note or proceedings; one
-that sits in no recognised entry makes the verdict ⚠ UNVERIFIED ("part C holds
-an entry the screen has no rule for — read it"). With an Anthropic key, Claude
-reads such a deed and its verdict stands, the entry shown as a soft flag.
+**An entry the screen has no rule for no longer passes.** Part C is cut into
+its entries, and each must be one a rule names, go on with the one before it,
+or say nothing ("Bez zápisu", a change of name or address, the report's
+footer); so must each note under an owner in part B ("Poznámka", "Iné údaje").
+Anything else makes the verdict ⚠ UNVERIFIED ("part C holds an entry the screen
+has no rule for — read it"). With an Anthropic key, Claude reads such a deed
+and its verdict stands, the entry shown as a soft flag.
 
 **A PASS is read again**: from the cadastre itself once it is
 `LV_PASS_RECHECK_DAYS` (30) old, and weekly (`LV_PASS_RECHECK_DEAL_DAYS`) for a
 deal in OFFER or later. The card shows when the deed was checked, with a ⚠ on
 a PASS over 30 days old. **📜 Read part C** on the card shows the stored deed's
-part C with the screen's reading marked.
+part C with the screen's reading marked, after any marked note from part B.
 
 How a check runs:
 
@@ -696,7 +698,8 @@ rejects a flat only once its own LV has been read. Until then the flat is
 The screen (`modules/lv_screen.py`) reads each encumbrance separately: a lien
 passes only when its **own** creditor ("v prospech …") is a bank or ŠFRB, and
 an exekúcia / konkurz / súdny spor — or a dražba (from part C on), výkon
-záložného práva, predbežné opatrenie, zaistenie or a dispute over ownership —
+záložného práva, výkon rozhodnutia, úpadok, a predbežné / neodkladné /
+zabezpečovacie opatrenie, zaistenie or a dispute over ownership —
 never passes, not even when the optional Claude read says otherwise. A
 leasing, insurance or factoring company of a banking group is not a bank. A report with no part C, or one cut short at
 the reader's length cap (`LV_TEXT_MAX_CHARS` in `kataster_scraper.py`), is

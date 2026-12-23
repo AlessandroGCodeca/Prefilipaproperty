@@ -1,0 +1,294 @@
+"""The title-deed check: entries it must notice, and ordinary deeds that must
+stay clean. A false "clean title" is the most expensive mistake the app can
+make; a clean deed called unknown costs a look at part C."""
+
+import pytest
+
+HEAD = ("VÝPIS Z LISTU VLASTNÍCTVA č. 4521 Okres: Bratislava V Obec: BA-m.č. PETRŽALKA "
+        "Katastrálne územie: Petržalka ČASŤ A: MAJETKOVÁ PODSTATA Byty a nebytové priestory "
+        "Vchod: Hálova 12 Byt č. 23 ČASŤ B: VLASTNÍCI A INÉ OPRÁVNENÉ OSOBY 1 Novák Ján, "
+        "Hálova 12, Bratislava Spoluvlastnícky podiel: 1/1 "
+        "Titul nadobudnutia: Kúpna zmluva V 12345/2015 ")
+BANK = ("1 V 100/2015 - Záložné právo v prospech Tatra banka, a.s., Hodžovo námestie 3, "
+        "811 06 Bratislava, IČO: 00686930 na byt č. 23 ")
+WATER = "1 Vecné bremeno - právo uloženia inžinierskych sietí v prospech ZSE a.s. - č.z. 23/05 "
+
+
+def sk(part_c="Bez zápisu.", note=""):
+    return f"{HEAD}{note}ČASŤ C: ŤARCHY {part_c}"
+
+
+@pytest.fixture
+def verdict(monkeypatch):
+    """The Slovak check's verdict on a deed, without Claude and the network."""
+    from modules import debt_bot
+
+    def check(text):
+        monkeypatch.setattr(debt_bot, "enrich_lv", lambda *a, **k: {
+            "status": "OK", "detail": "", "lv_text": text})
+        return debt_bot.check_flat_lv("Petržalka", "4521")
+    return check
+
+
+# ── An entry in part C that no rule names is never a clean title ─────────────
+NOT_CLEAN = [
+    "P 123/2022 - Uznesenie Okresného súdu o nariadení neodkladného opatrenia",
+    "Uznesenie Okresného súdu Nitra 12C/4/2024 o nariadení zabezpečovacieho opatrenia",
+    "P 5/2024 - Uznesenie OS Nitra, ktorým sa vlastníkovi ukladá zdržať sa scudzenia",
+    "Uznesenie o vyhlásení úpadku dlžníka",
+    "Vlastník je v úpadku",
+    "Príkaz na zaistenie nároku poškodeného",
+    "Uznesenie prokurátora o zaistení peňažných prostriedkov a nehnuteľností",
+    "Upovedomenie o začatí vymáhania daňového nedoplatku",
+    "Výkon rozhodnutia predajom nehnuteľnosti",
+    "Oznámenie o predaji zálohu",
+    "Podaný návrh na vyslovenie neplatnosti kúpnej zmluvy",
+    "Prebieha konanie o vydržaní",
+    "Prebieha konanie o dedičstve po nebohom vlastníkovi",
+    "Vlastník nesmie nehnuteľnosť scudziť ani zaťažiť",
+    "Blokácia nehnuteľnosti",
+    "Blokácia, P 5/2020",
+    "Stavebná uzávera",
+    "Zmluva o budúcej kúpnej zmluve v prospech Peter Malý",
+    "Zmluva o nájme bytu s Peter Malý",
+    "Záložná zmluva v prospech Kováč Peter",
+    "Rozhodnutie daňového úradu Bratislava č. 55/2024",
+    "P 5/2024 lustrácia",
+    "Právo užívania bytu v prospech Mária Nová",
+    "Ťarcha v prospech Kováč Peter",
+    "Vlastník zomrel 1.2.2024",
+    "Zápis žiadosti Kováč Peter o vrátenie bytu",
+]
+AROUND = [
+    "{}",
+    "1 {}",
+    "1 {}. Iné údaje: Bez zápisu. Poznámka: Bez zápisu.",
+    BANK + "2 {}",
+    BANK + "1 P 77/2024 - {}",
+    BANK + "Poznámka: {}",
+    BANK + "Iné údaje: {}",
+    BANK + "Zapísané 5.5.2015. {}",
+    "{} 2 V 100/2015 - Záložné právo v prospech Tatra banka, a.s.",
+    "1 Vecné bremeno - právo prechodu a prejazdu cez pozemok parc. č. 55/2 v prospech "
+    "vlastníka pozemku parc. č. 55/3 - Z 44/2010 2 {}",
+]
+
+
+@pytest.mark.parametrize("around", AROUND)
+@pytest.mark.parametrize("entry", NOT_CLEAN)
+def test_an_entry_worded_in_no_known_way_is_not_clean(entry, around, verdict):
+    assert verdict(sk(around.format(entry)))["status"] != "PASS"
+
+
+@pytest.mark.parametrize("entry", NOT_CLEAN)
+def test_nor_in_a_report_printed_in_capitals(entry, verdict):
+    assert verdict(sk(BANK + "2 " + entry).upper())["status"] != "PASS"
+
+
+@pytest.mark.parametrize("entry,flag", [
+    (NOT_CLEAN[0], "neodkladné opatrenie"), (NOT_CLEAN[1], "neodkladné opatrenie"),
+    (NOT_CLEAN[3], "úpadok"), (NOT_CLEAN[5], "zaistenie"), (NOT_CLEAN[8], "výkon rozhodnutia"),
+    (NOT_CLEAN[9], "výkon záložného práva"),
+])
+def test_a_court_order_or_insolvency_blocks_whoever_reads_it(entry, flag, verdict):
+    res = verdict(sk(BANK + "2 " + entry))
+    assert res["status"] == "REJECT" and not res["claude_may_clear"]
+    assert flag in [e["flag"] for e in res["entries"]]
+
+
+def test_a_bare_part_c_heading_is_read_for_unknown_entries_too(verdict):
+    text = sk("Blokácia nehnuteľnosti").replace("ČASŤ C: ŤARCHY", "ČASŤ C")
+    assert verdict(text)["status"] == "UNVERIFIED"
+
+
+# ── … and an ordinary deed stays clean ───────────────────────────────────────
+CLEAN = [
+    "Bez zápisu.",
+    "Bez zápisu. Iné údaje: Bez zápisu. Poznámka: Bez zápisu.",
+    "Bez tiarch.",
+    "Žiadne.",
+    "Žiadne ťarchy. Iné údaje: žiadne",
+    "Nie sú evidované žiadne ťarchy.",
+    "Por.č.: 1 Bez zápisu. Informatívny výpis Údaje platné k: 10.11.2026 Vytvorené cez "
+    "katastrálny portál Strana 1 z 2",
+    BANK,
+    BANK + "Iné údaje: Bez zápisu. Poznámka: Bez zápisu. Výpis je nepoužiteľný na právne úkony",
+    BANK.upper() + "INÉ ÚDAJE: BEZ ZÁPISU. POZNÁMKA: BEZ ZÁPISU.",
+    BANK + "podľa zmluvy o zriadení záložného práva V 100/2015 zo dňa 5.5.2015, vklad povolený "
+    "dňa 20.5.2015",
+    BANK + "na zabezpečenie pohľadávky z úverovej zmluvy č. 123/2015 vo výške 85 000 EUR s "
+    "príslušenstvom",
+    "1 Záložné právo v prospech Slovenská sporiteľňa, a.s., Tomášikova 48 Bratislava, IČO: "
+    "00151653, zapísaná v Obchodnom registri Mestského súdu Bratislava III, oddiel Sa, vložka "
+    "č. 601/B, na zabezpečenie pohľadávky podľa Zmluvy o úvere č. 5012345 - V 4455/2018",
+    "1 Záložné právo v prospech Prima banka Slovensko, a.s., Hodžova 11 Žilina, IČO 31575951 - "
+    "V 88/2019 Zmluva o zriadení záložného práva zo dňa 1.2.2019",
+    BANK + "2 Záložné právo v zmysle § 15 zákona č. 182/1993 Z.z. v prospech ostatných "
+    "vlastníkov bytov a nebytových priestorov v dome",
+    "Záložné právo v prospech Spoločenstvo vlastníkov bytov Hálova 12, IČO 12345678 podľa § 15 "
+    "zák. č. 182/1993 Z.z.",
+    WATER,
+    WATER + "2 Vecné bremeno - právo prechodu a prejazdu v prospech vlastníka pozemku parc. č. "
+    "55/3 - č.z. 24/05",
+    "1 Vecné bremeno in personam v prospech Západoslovenská distribučná, a.s., Čulenova 6 "
+    "Bratislava, IČO 36361518, spočívajúce v práve uloženia elektrického vedenia podľa V 512/2019",
+    "1 V 512/2019 - Vecné bremeno in personam v prospech Západoslovenská distribučná, a.s., "
+    "Čulenova 6 Bratislava, IČO 36361518 - právo uloženia elektrického vedenia a povinnosť "
+    "strpieť prístup k nemu",
+    "1 Predkupné právo v prospech Mesto Nitra podľa V 300/1996 o prevode vlastníctva bytu",
+    "1 Záložné právo v prospech VÚB, a.s., Mlynské nivy 1 Bratislava podľa V 55/2020 na "
+    "zabezpečenie dlhu a všetkých záväzkov z úveru",
+    "1 Vecné bremeno spočívajúce v povinnosti vlastníka strpieť uloženie kanalizačnej prípojky "
+    "podľa zmluvy o zriadení vecného bremena V 77/2011 zo dňa 3.3.2011",
+    "1 Predkupné právo v prospech Mestská časť Bratislava-Petržalka podľa zmluvy o prevode "
+    "vlastníctva bytu V 300/1996",
+    BANK + "2 Zákaz scudzenia a zaťaženia v prospech Tatra banka, a.s. - V 100/2015",
+    "Iné údaje: 1 Žiadosť o zápis zmeny priezviska R 1234/2018 Poznámka: Bez zápisu.",
+    BANK + "Iné údaje: R 55/2020 - Zmena trvalého pobytu vlastníka",
+    BANK + "Iné údaje: Zápis geometrického plánu č. 45/2012, Z 991/2012",
+    BANK + "Iné údaje: Oznámenie o určení súpisného čísla Z 12/2003",
+    BANK + "Iné údaje: Kolaudačné rozhodnutie č. 55/1998 Z 12/1999",
+    BANK + "Iné údaje: Zmena priezviska z Nová na Malá - sobášny list R 9/2020",
+]
+
+
+@pytest.mark.parametrize("part_c", CLEAN)
+def test_an_ordinary_deed_stays_clean(part_c, verdict):
+    res = verdict(sk(part_c))
+    assert res["status"] == "PASS", res["detail"]
+
+
+# ── The second easement, pre-emption right or ban is an entry of its own ─────
+@pytest.mark.parametrize("second", [
+    "2 Vecné bremeno - právo doživotného užívania bytu v prospech Mária Nová - č.z. 55/05",
+    "Vecné bremeno - právo doživotného užívania bytu v prospech Mária Nová",
+    "2 Právo doživotného bývania v byte v prospech Mária Nová",
+    "2 Zmluva o zriadení vecného bremena - doživotné užívanie bytu v prospech Mária Nová",
+    "VZ 55/05 Vecné bremeno v prospech Mária Nová",
+    "a vecné bremeno spočívajúce v doživotnom užívaní bytu v prospech Mária Nová",
+])
+def test_a_lifetime_right_behind_a_utility_easement_blocks(second, verdict):
+    res = verdict(sk(WATER + second))
+    assert res["status"] == "REJECT"
+    assert "Mária" in res["detail"] or "lifetime" in res["detail"]
+
+
+@pytest.mark.parametrize("first,second", [
+    ("1 Predkupné právo v prospech Mesto Nitra - č.z. 12/98",
+     "2 Predkupné právo v prospech Peter Malý - č.z. 13/05"),
+    ("1 Zákaz prevodu v prospech Tatra banka, a.s. - č.z. 12/98",
+     "2 Zákaz prevodu v prospech Peter Malý - č.z. 13/05"),
+])
+def test_a_private_right_beside_a_public_one_blocks_either_way_round(first, second, verdict):
+    for part_c in (f"{first} {second}", f"{second} {first}"):
+        res = verdict(sk(part_c))
+        assert res["status"] == "REJECT" and "Peter Malý" in res["detail"]
+
+
+# ── Notes under an owner, part B ─────────────────────────────────────────────
+@pytest.mark.parametrize("label", ["Poznámka: ", "Poznámka ", "Iné údaje: ", "Poznámky: 1 "])
+@pytest.mark.parametrize("entry", NOT_CLEAN[:-1] + [
+    "P 9/2024 - Podaná žaloba o určenie neplatnosti kúpnej zmluvy",
+    "Oznámenie o dražbe č. 5/2024",
+])
+def test_a_note_under_an_owner_is_read(entry, label, verdict):
+    res = verdict(sk(note=label + entry + " "))
+    assert res["status"] != "PASS"
+
+
+@pytest.mark.parametrize("note", [
+    "Poznámka: Bez zápisu. ", "Poznámka Bez zápisu. Iné údaje Bez zápisu. ",
+    "Iné údaje: Bez zápisu. Poznámka: Bez zápisu. 2 Nováková Mária, r. Malá, Hálova 12, "
+    "Bratislava Spoluvlastnícky podiel: 1/2 Titul nadobudnutia: Uznesenie o dedičstve "
+    "12D/55/2010 Poznámka: Bez zápisu. ",
+    "Poznámka: Bez zápisu. 2 Malý Peter, Hálova 12 Titul nadobudnutia: Zápisnica o dražbe, "
+    "výkon rozhodnutia Z 12/2011 ",
+    "Iné údaje: Zmena priezviska R 12/2019 ",
+])
+def test_an_empty_or_tidy_note_under_an_owner_stays_clean(note, verdict):
+    res = verdict(sk(note=note))
+    assert res["status"] == "PASS", res["detail"]
+
+
+@pytest.mark.parametrize("title", [
+    "Uznesenie Okresného súdu Nitra o dedičstve 12D/55/2010",
+    "Rozsudok Okresného súdu Nitra o vydržaní 5C/1/2009",
+    "Kúpna zmluva s správcom v konaní o úpadku",
+    "Uznesenie o udelení príklepu, výkon rozhodnutia predajom",
+    "Osvedčenie o vydržaní N 12/2004",
+])
+def test_how_the_owner_acquired_it_burdens_nothing(title, verdict):
+    text = sk().replace("Kúpna zmluva V 12345/2015", title)
+    assert verdict(text)["status"] == "PASS"
+
+
+def test_an_unlabelled_ban_under_an_owner_is_read(verdict):
+    text = sk().replace("Titul nadobudnutia",
+                        "Vlastník nesmie nehnuteľnosť scudziť ani zaťažiť Titul nadobudnutia")
+    assert verdict(text)["status"] == "UNVERIFIED"
+
+
+def test_read_part_c_shows_the_note_under_an_owner_first():
+    from dashboard.lv_view import part_c_html
+    html = part_c_html(sk(note="Poznámka: Blokácia nehnuteľnosti "))
+    assert '<span class="lvu">Blokácia' in html and "ČASŤ C" in html
+    assert "Novák" not in html
+    assert "Blokácia" not in part_c_html(sk())
+
+
+def test_claudes_safe_clears_no_note_it_was_not_sent(monkeypatch, verdict):
+    from modules import debt_bot
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: True)
+    safe = {"risk_level": "LOW", "is_safe_to_proceed": True, "flags": [], "summary": "Clean."}
+    note = "Poznámka: Blokácia nehnuteľnosti "
+    owners = "".join(f"{i} Novák Ján, Hálova {i}, Bratislava " for i in range(2, 150))
+    long = verdict(sk(note=owners + note))
+    assert debt_bot._decide_lv(long, safe)["status"] == "UNVERIFIED"
+    short = verdict(sk(note=note))
+    assert debt_bot._decide_lv(short, safe)["status"] == "PASS"
+
+
+def test_passes_made_under_the_older_rules_are_read_again(full_db):
+    import database
+    from database.schema import _rescreen_lv_passes
+    from tests.conftest import make_listing
+    for lid, st in (("p", "PASS"), ("r", "REJECTED")):
+        database.upsert_listing(make_listing(lid))
+        database.set_lv_status(lid, st, "záložné právo", "d")
+    conn = database.get_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES ('lv_rules_sk', '4')")
+    _rescreen_lv_passes(conn)
+    conn.commit()
+    got = dict(conn.execute("SELECT id, lv_status FROM listings").fetchall())
+    conn.close()
+    assert got == {"p": "PENDING", "r": "REJECTED"}
+
+
+# ── A bank's name beside a private creditor clears nothing ───────────────────
+@pytest.mark.parametrize("creditor", [
+    "Kováč Peter ako postupník Slovenskej sporiteľne",
+    "Kováč Peter, nar. 1.1.1970, ako postupník Slovenskej sporiteľne, a.s.",
+    "Kováč Peter a Tatra banka a.s.",
+    "Tatra banka, a.s. a Kováč Peter, nar. 1.1.1970",
+    "Tatra banka a Kováč Peter",
+    "Tatra banka, a.s., Hodžovo námestie 3, Bratislava a Kováč Peter, nar. 1.1.1970",
+    "EOS KSI Slovensko, s.r.o. právny nástupca Tatra banka, a.s.",
+    "EOS KSI Slovensko právny nástupca Volksbank Slovensko",
+    "Slovenská sporiteľňa, a.s., pohľadávka postúpená na EOS KSI Slovensko, s.r.o.",
+])
+def test_a_private_creditor_beside_a_bank_blocks(creditor, verdict):
+    assert verdict(sk(f"1 V 10/2019 - Záložné právo v prospech {creditor}"))["status"] == "REJECT"
+
+
+@pytest.mark.parametrize("creditor", [
+    "Tatra banka, a.s. a Slovenská sporiteľňa, a.s.",
+    "Slovenská záručná a rozvojová banka, a.s.", "SLOVENSKÁ ZÁRUČNÁ A ROZVOJOVÁ BANKA, A.S.",
+    "UniCredit Bank Czech Republic and Slovakia, a.s.",
+    "Všeobecná úverová banka, a.s., ako záložný veriteľ",
+    "Tatra banka, a.s. (právny nástupca Raiffeisen banka)",
+    "Volksbank Slovensko, a.s., pohľadávka postúpená na Prima banka Slovensko, a.s.",
+])
+def test_banks_together_or_with_a_long_name_are_banks(creditor, verdict):
+    res = verdict(sk(f"1 V 10/2019 - Záložné právo v prospech {creditor}"))
+    assert res["status"] == "PASS", res["detail"]
