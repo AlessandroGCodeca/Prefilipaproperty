@@ -292,3 +292,81 @@ def test_a_private_creditor_beside_a_bank_blocks(creditor, verdict):
 def test_banks_together_or_with_a_long_name_are_banks(creditor, verdict):
     res = verdict(sk(f"1 V 10/2019 - Záložné právo v prospech {creditor}"))
     assert res["status"] == "PASS", res["detail"]
+
+
+# ── Czech výpis ──────────────────────────────────────────────────────────────
+def cz(part_c="  Bez zápisu\n", part_d="  Bez zápisu\n"):
+    from modules import lv_cz
+    from tests.test_lv_cz import lv
+    return lv_cz.check_text(lv(part_c, part_d))
+
+
+CZ_BANK = ("  o Zástavní právo smluvní\n      Oprávnění pro Komerční banka, a.s., Na Příkopě 33, "
+           "Praha 1, RČ/IČO: 45317054\n      Povinnost k Jednotka: č. 101/5\n      Listina Smlouva o "
+           "zřízení zástavního práva podle obč.z. ze dne 01.02.2020. V-1234/2020-101\n")
+
+
+@pytest.mark.parametrize("entry", [
+    "Zahájení výkonu zástavního práva", "Zahájení výkonu zást. práva",
+    "Oznámení o zahájení výkonu zástavního práva",
+])
+def test_a_bank_selling_the_flat_is_distress(entry):
+    res = cz(CZ_BANK, f"  o {entry}\n      Oprávnění pro Komerční banka, a.s.\n"
+                      "      Povinnost k Jednotka: č. 101/5\n")
+    assert res["status"] == "REJECT" and not res["claude_may_clear"]
+    assert res["flag"] == "výkon zástavního práva"
+    assert "2 bank" not in res["detail"]
+    assert cz(CZ_BANK)["status"] == "PASS"
+
+
+@pytest.mark.parametrize("entry", [
+    "Závazek nezajistit zást. pr. ve výhodnějším pořadí nový dluh",
+    "Závazek neumožnit zápis nového zást. práva namísto starého",
+    "Závazek neumožnit zápis nového zástavního práva namísto starého",
+])
+@pytest.mark.parametrize("oneline", [False, True])
+def test_a_banks_negative_pledge_goes_with_its_mortgage(entry, oneline):
+    body = ("  o {}\n      Oprávnění pro {}, RČ/IČO: 45317054\n      Povinnost k Jednotka: č. "
+            "101/5\n      Listina Smlouva o zřízení zástavního práva podle obč.z. ze dne "
+            "01.02.2020. V-1234/2020-101\n")
+
+    def read(holder):
+        part_c = CZ_BANK + body.format(entry, holder)
+        return cz(" ".join(part_c.split()) + "\n" if oneline else part_c)
+    res = read("Komerční banka, a.s.")
+    assert res["status"] == "PASS", res["detail"]
+    assert read("Osoba Testovací")["status"] == "REJECT"
+
+
+@pytest.mark.parametrize("creditor,want", [
+    ("Novák Petr jako postupník České spořitelny", "REJECT"),
+    ("Novák Petr a Česká spořitelna, a.s.", "REJECT"),
+    ("Česká spořitelna, a.s. a Novák Petr", "REJECT"),
+    ("Česká spořitelna, a.s.", "PASS"),
+    ("Českomoravská záruční a rozvojová banka, a.s.", "PASS"),
+    ("Wüstenrot - stavební spořitelna a.s.", "PASS"),
+])
+def test_a_czech_private_creditor_beside_a_bank_blocks(creditor, want):
+    assert cz(f"  o Zástavní právo smluvní\n      Oprávnění pro {creditor}, RČ/IČO: 0\n"
+              "      Povinnost k Jednotka: č. 101/5\n")["status"] == want
+
+
+def test_stored_czech_verdicts_are_read_again_once(full_db):
+    import database
+    from database.schema import _rescreen_lv_cz
+    from tests.conftest import make_listing
+    for lid, st, reason in (("p", "PASS", ""), ("r", "REJECTED", "zástavní právo"),
+                            ("x", "REJECTED", "exekuce"), ("n", "PASS", "")):
+        database.upsert_listing(make_listing(lid, market="cz"))
+        database.set_lv_status(lid, st, reason, "d")
+        if lid != "n":                       # no výpis on file: nothing to read again
+            database.set_lv_document(lid, "výpis")
+    conn = database.get_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("DELETE FROM app_state WHERE key = 'lv_rules_cz'")
+    assert _rescreen_lv_cz(conn) == 2
+    assert _rescreen_lv_cz(conn) == 0
+    conn.commit()
+    got = dict(conn.execute("SELECT id, lv_status FROM listings").fetchall())
+    conn.close()
+    assert got == {"p": "PENDING", "r": "PENDING", "x": "REJECTED", "n": "PASS"}

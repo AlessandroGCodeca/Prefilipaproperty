@@ -725,6 +725,29 @@ def _rescreen_lv_passes(conn) -> int:
     return n
 
 
+def _rescreen_lv_cz(conn) -> int:
+    """The same for Czech verdicts (modules.lv_screen_cz.RULES_VERSION): each
+    PASS, and each rejection on a lien, is read again from the výpis on file."""
+    from modules.lv_screen_cz import RULES_VERSION
+    conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT)")
+    row = conn.execute("SELECT value FROM app_state WHERE key = 'lv_rules_cz'").fetchone()
+    if row and int(row[0]) >= RULES_VERSION:
+        return 0
+    n = 0
+    if _has_table(conn, "lv_documents"):
+        n = conn.execute(
+            "UPDATE listings SET lv_status = 'PENDING', "
+            "lv_detail = 'Checked again under updated LV rules (a pledgee enforcing its "
+            "lien blocks; a bank''s negative pledge does not).' "
+            "WHERE market = 'cz' AND id IN (SELECT listing_id FROM lv_documents) "
+            "AND (lv_status IN ('PASS', 'CLEAN') OR (lv_status = 'REJECTED' AND id IN "
+            "(SELECT listing_id FROM rejections_log WHERE reason = 'zástavní právo')))"
+        ).rowcount
+    conn.execute("INSERT OR REPLACE INTO app_state (key, value) VALUES ('lv_rules_cz', ?)",
+                 (str(RULES_VERSION),))
+    return n
+
+
 def init_db():
     conn = _db.get_conn()
     try:
@@ -746,6 +769,7 @@ def init_db():
         _backfill_listing_coords(conn)
         _mark_legacy_lv_passes_unverified(conn)
         _rescreen_lv_passes(conn)
+        _rescreen_lv_cz(conn)
         # rent_comps used to be seeded with hand-typed 'baseline_2026' rows
         # (invented sample counts, never read). The table now holds only live
         # comps built from scraped rentals (engine/rent_comps), so the seed rows
