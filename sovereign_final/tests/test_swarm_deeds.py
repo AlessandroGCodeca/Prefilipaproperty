@@ -447,3 +447,274 @@ def test_erasing_removes_the_building_plots_owners(full_db):
     ks._cache_put("804959|1234/5|C", r)
     assert database.erase_owner_data("e1")["cadastre_cache"] == 1
     assert "Novák" not in _database_text(database)
+
+
+# ── A re-check that read nothing removes no rejection ────────────────────────
+@pytest.fixture
+def cadastre(full_db, monkeypatch):
+    """A listing "f1" on LV 4521 and a cadastre whose answer the test sets:
+    a deed's HTML, or None while the portal is down. Claude is off."""
+    import database
+    import kataster_scraper as ks
+    from modules import debt_bot
+    from tests.conftest import make_listing
+    database.upsert_listing(make_listing("f1"))
+    database.set_flat_lv("f1", "4521", "Petržalka")
+    portal = {"answer": None}
+
+    def get(url, accept=""):
+        if portal["answer"] is None:
+            raise ks.CadastreError("skgeodesy.sk unreachable")
+        return portal["answer"]
+    monkeypatch.setattr(ks, "resolve_cadastral_unit", lambda a: {"code": 804959, "name": a})
+    monkeypatch.setattr(ks, "_cadastral_get", get)
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: False)
+    return portal
+
+
+def _status(lid="f1"):
+    import database
+    return database.get_lv_row(lid)["lv_status"]
+
+
+EXEKUCIA = "1 Exekučný príkaz EX 55/2021 v prospech Peter Malý"
+MAINTENANCE = "<html><body>" + "Služba je dočasne nedostupná z dôvodu údržby. " * 5 + "</body></html>"
+
+
+@pytest.mark.parametrize("down", [None, MAINTENANCE])
+def test_a_rejection_stays_while_the_cadastre_cannot_be_read(cadastre, down):
+    import database
+    from modules import debt_bot
+    cadastre["answer"] = sk(EXEKUCIA)
+    assert debt_bot.reverify("f1")["status"] == "REJECT"
+    was = database.get_lv_row("f1")
+    cadastre["answer"] = down
+    res = debt_bot.reverify("f1")
+    assert res["status"] == "REJECT" and "couldn't be re-checked" in res["detail"]
+    assert database.get_lv_row("f1") == was               # reason and date too
+    cadastre["answer"] = sk()                             # read again: struck off
+    assert debt_bot.reverify("f1")["status"] == "PASS"
+
+
+@pytest.mark.parametrize("lv,area", [("9999", "Petržalka"), ("4521", "Nitra")])
+def test_a_rejection_does_not_speak_for_another_deed(cadastre, lv, area):
+    from modules import debt_bot
+    cadastre["answer"] = sk(EXEKUCIA)
+    debt_bot.reverify("f1")
+    cadastre["answer"] = None
+    assert debt_bot.reverify("f1", lv_number=lv, cadastral_area=area)["status"] == "UNVERIFIED"
+    assert _status() == "UNVERIFIED"
+
+
+# ── An error page is no deed ─────────────────────────────────────────────────
+def test_a_maintenance_page_is_not_kept_as_the_deed(cadastre):
+    import kataster_scraper as ks
+    cadastre["answer"] = sk(EXEKUCIA)
+    ks.enrich_lv("Petržalka", "4521")
+    cadastre["answer"] = MAINTENANCE
+    assert ks.enrich_lv("Petržalka", "4521", refresh=True)["status"] == "ERROR"
+    assert "EX 55/2021" in ks.cached_lv_text("Petržalka", "4521")[0]    # the good copy stays
+
+
+def test_an_error_page_kept_by_an_older_version_is_read_again(cadastre):
+    import kataster_scraper as ks
+    r = ks._new_result({"cadastral_area": "Petržalka", "lv_no": "4521", "register": "LV"})
+    r.update(status="OK", lv={"no": "4521"}, lv_text="Služba je dočasne nedostupná. " * 5)
+    ks._cache_put("lv|petrzalka|4521", r)
+    cadastre["answer"] = sk(EXEKUCIA)
+    assert "EX 55/2021" in ks.enrich_lv("Petržalka", "4521")["lv_text"]
+
+
+# ── The land's LV is not the flat's ──────────────────────────────────────────
+LAND = ("LIST VLASTNÍCTVA č. 900 ČASŤ A: MAJETKOVÁ PODSTATA Parcely registra \"C\" 1234/5 Zastavaná "
+        "plocha a nádvorie Stavby Súpisné číslo 3456 bytový dom Byty a nebytové priestory: Bez "
+        "zápisu. ČASŤ B: VLASTNÍCI 1 Novák Ján, Hálova 12, Bratislava ČASŤ C: ŤARCHY ")
+
+
+@pytest.mark.parametrize("part_c", ["Bez zápisu.", "1 Záložné právo v prospech Peter Malý"])
+def test_the_plots_lv_never_speaks_for_the_flat(cadastre, part_c):
+    import database
+    from modules import debt_bot
+    database.set_parcel_data("f1", "Petržalka", "1234/5", 804959, 900)
+    cadastre["answer"] = LAND + part_c
+    res = debt_bot.reverify("f1", lv_number="900")
+    assert res["status"] == "UNVERIFIED" and "lists no flat" in res["detail"]
+
+
+def test_a_deed_without_a_flat_is_no_flats_deed(verdict):
+    res = verdict(LAND + "Bez zápisu.")
+    assert res["status"] == "UNVERIFIED" and "lists no flat" in res["detail"]
+
+
+@pytest.mark.parametrize("flat", ["Byt č. 23", "Vchod: 2 Číslo bytu: 23", "Byty: 1 2 3",
+                                  "Nebytový priestor č. 9-12", "Apartmán č. 4"])
+def test_a_deed_that_lists_flats_passes(flat, verdict):
+    text = LAND.replace("Byty a nebytové priestory: Bez zápisu.", flat) + "Bez zápisu."
+    assert verdict(text)["status"] == "PASS"
+
+
+# ── A verdict obtained during the daily run is newer than the run's ──────────
+@pytest.mark.parametrize("when", ["during the batch", "before its turn"])
+def test_the_daily_run_leaves_a_newer_verdict(cadastre, monkeypatch, when):
+    import database
+    from modules import debt_bot
+    from tests.conftest import make_listing
+    database.upsert_listing(make_listing("f0"))
+    cadastre["answer"] = sk()
+    real = debt_bot.check_listing
+
+    def owner_acts():
+        cadastre["answer"] = sk(EXEKUCIA)
+        with monkeypatch.context() as m:
+            m.setattr(debt_bot, "claude_enabled", lambda: False)
+            m.setattr(debt_bot, "check_listing", real)
+            assert debt_bot.reverify("f1")["status"] == "REJECT"
+        cadastre["answer"] = sk()
+
+    def check(row, **kw):
+        if when == "before its turn" and row["id"] == "f0":
+            owner_acts()
+        return real(row, **kw)
+
+    def batch(asks):
+        if when == "during the batch":
+            owner_acts()
+        return [{"risk_level": "LOW", "is_safe_to_proceed": True, "flags": [],
+                 "summary": "Clean."} for _ in asks]
+    monkeypatch.setattr(debt_bot, "check_listing", check)
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: True)
+    monkeypatch.setattr(debt_bot, "ask_json_many", batch)
+    order = debt_bot.get_pending_lv
+    monkeypatch.setattr(debt_bot, "get_pending_lv",
+                        lambda **k: sorted(order(**k), key=lambda r: r["id"]))
+    debt_bot.run_debt_filter(batch=True)
+    assert _status() == "REJECTED"
+    assert _status("f0") == "UNVERIFIED"
+
+
+def test_the_daily_run_stores_what_nobody_touched(cadastre, monkeypatch):
+    from modules import debt_bot
+    cadastre["answer"] = sk()
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: True)
+    monkeypatch.setattr(debt_bot, "ask_json_many", lambda asks: [None for _ in asks])
+    monkeypatch.setattr(debt_bot, "claude_analyze_lv", lambda *a, **k: None)
+    assert debt_bot.run_debt_filter(batch=True) == (1, 0, 0)
+    assert _status() == "PASS"
+
+
+def test_the_run_says_how_many_flats_had_no_pin(full_db, monkeypatch, caplog):
+    import database
+    from modules import debt_bot
+    from tests.conftest import make_listing
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: False)
+    database.upsert_listing(make_listing("n1"))
+    with caplog.at_level("INFO"):
+        assert debt_bot.run_debt_filter() == (0, 0, 1)
+    assert "1 without a map pin" in caplog.text
+
+
+# ── A Czech PASS is read again, and ages without a date line ─────────────────
+def _days_ago(n):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(days=n)).isoformat()
+
+
+def _cz_flat(pasted_days_ago):
+    import database
+    from tests.conftest import make_listing
+    from tests.test_lv_cz import lv
+    database.upsert_listing(make_listing("z1", market="cz"))
+    database.set_lv_document("z1", lv())
+    conn = database.get_conn()
+    conn.execute("UPDATE lv_documents SET added_at = ?", (_days_ago(pasted_days_ago),))
+    conn.commit()
+    conn.close()
+
+
+def test_a_czech_pass_without_an_lv_number_is_due_again(full_db):
+    import database
+    _cz_flat(40)
+    database.set_lv_status("z1", "PASS", "", "clean")
+    conn = database.get_conn()
+    conn.execute("UPDATE listings SET lv_checked_at = ?", (_days_ago(9),))
+    conn.commit()
+    conn.close()
+    assert database.get_pending_lv(pass_days=30, deal_days=7) == []
+    database.set_deal_stage("z1", "OFFER")
+    assert [r["id"] for r in database.get_pending_lv(pass_days=30, deal_days=7)] == ["z1"]
+    assert [r["id"] for r in database.get_pending_lv(pass_days=8)] == ["z1"]
+
+
+@pytest.mark.parametrize("days,want", [(2, "PASS"), (200, "UNVERIFIED")])
+def test_an_undated_vypis_is_as_old_as_its_paste(full_db, monkeypatch, days, want):
+    from modules import debt_bot
+    monkeypatch.setattr(debt_bot, "claude_enabled", lambda: False)
+    _cz_flat(days)
+    res = debt_bot.reverify("z1")
+    assert res["status"] == want and "no date" in res["detail"]
+
+
+# ── Cooperative flats ────────────────────────────────────────────────────────
+@pytest.mark.parametrize("text,coop", [
+    ("Byt je v osobnom vlastníctve, nie v družstevnom.", False),
+    ("Nejde o družstevný byt.", False), ("Nie je to družstevný byt", False),
+    ("Byt v bývalom družstevnom dome, v osobnom vlastníctve", False),
+    ("Postavený ako družstevný, dnes OV", False), ("Byt je na ulici Družstevná", False),
+    ("Družstevný byt, nejde o osobné vlastníctvo", True),
+    ("Nie je to osobné vlastníctvo, byt je družstevný", True),
+    ("Nejde o družstevný byt z roku 1980? Áno, je to družstevný byt.", True),
+    ("Predaj družstevného bytu", True),
+])
+def test_a_denied_slovak_cooperative_is_none(text, coop):
+    from modules.debt_bot import is_cooperative_sk
+    assert is_cooperative_sk(text) is coop
+
+
+@pytest.mark.parametrize("text,coop", [
+    ("Nejedná se o družstevní byt", False), ("Byt v OV, nikoliv v družstevním", False),
+    ("Není to družstevní byt", False), ("Byt v bývalém družstevním domě, OV", False),
+    ("Není to osobní vlastnictví, byt je družstevní", True), ("Prodej družstevního bytu", True),
+])
+def test_a_denied_czech_cooperative_is_none(text, coop):
+    from modules.lv_cz import is_cooperative
+    assert is_cooperative(text) is coop
+
+
+# ── Who sells it ─────────────────────────────────────────────────────────────
+def test_a_spaced_ico_and_a_house_number_open_no_owner():
+    from modules.seller_check import owners
+    text = ("ČASŤ B: VLASTNÍCI A INÉ OPRÁVNENÉ OSOBY 1 STAV PLUS s.r.o., Hlavná 12 Nitra, "
+            "IČO: 36 123 456 Spoluvlastnícky podiel: 1/2 2 Nová Mária, Dlhá 7, Nitra "
+            "Spoluvlastnícky podiel: 1/4 5 Malý Peter, Krátka 1 Žilina ČASŤ C: ŤARCHY")
+    assert [(o["name"], o["ico"], o["company"]) for o in owners(text)] == [
+        ("STAV PLUS s.r.o.", "36123456", True), ("Nová Mária", "", False),
+        ("Malý Peter", "", False)]
+
+
+@pytest.mark.parametrize("market", ["sk", "cz"])
+def test_an_unreachable_register_is_not_ok(market):
+    from modules.seller_check import check_company
+
+    def down(*a, **k):
+        raise OSError("no DNS")
+    res = check_company("36123456", market, get=down)
+    assert res["ok"] is False and "not reachable" in res["status"]
+
+
+def test_the_card_shows_an_unreachable_register_as_a_warning(monkeypatch):
+    from dashboard import due_diligence as dd
+    from modules import seller_check
+    shown = []
+
+    class St:
+        session_state = {"ddsc_res_x": [
+            {"ico": "1", "name": "", "source": "R", "status": "register not reachable (OSError)",
+             "warnings": [], "ok": False},
+            {"ico": "2", "name": "", "source": "R", "status": "checked", "warnings": [], "ok": True}]}
+
+        def __getattr__(self, name):
+            return lambda *a, **k: shown.append((name, a[0] if a else ""))
+    monkeypatch.setattr(dd, "st", St())
+    monkeypatch.setattr(seller_check, "owners", lambda *a: [])
+    dd._seller_checks({"id": "x"}, "x", False, False)
+    assert [n for n, t in shown if "R:" in t] == ["warning", "success"]

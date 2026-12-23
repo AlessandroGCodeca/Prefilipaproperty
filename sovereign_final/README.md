@@ -217,7 +217,7 @@ before; Czechia is added next to it.
 | Rentals (comps) | Bazoš `/pronajmu/byt/`, Bezrealitky rental pages | `scraper/rentals_cz.py` → `engine/rent_comps_cz.py` |
 | Rent baseline | Deloitte Rent Index Q2 2026 — asking rents of flats that let, as on the portals (the measure MF's official rent map uses), not contract rents: Praha 462 and Praha 1–10 (442–493), Brno 390, Hradec Králové 318, Pardubice 314, Plzeň 301, Olomouc 296, Liberec 289, Zlín 287, České Budějovice 283, Jihlava 257, Ostrava 254, Karlovy Vary 246, Ústí nad Labem 221 Kč/m² | other towns: live comps only, or not scored |
 | Sale-price benchmark | ČSÚ open dataset **CEN0402** (Průměrné kupní ceny nemovitostí – data ČÚZK): the average purchase price per m² of flats in 2025 for all 14 kraje and 76 okresy, from the cadastre's record of each transfer with a stated price — e.g. Praha 131 520, Brno-město 99 713, Plzeň-město 73 399, Sokolov 33 203 Kč/m². Prague's and Brno's districts take their city's figure × how their listings' asking prices compare with the whole city's (`engine/price_comps_cz.py`, 8+ listings in the district, 30+ in the city); until then the city's figure, which the card says | `engine/cz_regional_prices.csv`, rebuilt by `dev/build_cz_regional_prices.py`; `data/cz_regional_prices.csv` overrides rows |
-| Title deed (LV) | the flat's **výpis z LV, pasted on its card** (or, once rejected, in the REJECTED tab), screened with Czech vocabulary — PASS / REJECTED / UNVERIFIED as in Slovakia. PASS needs part C in the text and the výpis to run on to part E (so a page cut off inside C or D can't pass), the flat's unit in part B, every entry of parts C–D to be one the screen knows, the LV number and k.ú. to match the card's, and a výpis no older than `CZ_LV_MAX_VYPIS_AGE_DAYS` (30 days, read from its "stav evidovaný k datu" line); the building's own LV (the number the card shows for the plot, with no units) is never taken as the flat's; a cooperative flat (its ad, or a družstvo owning it in part A) is never PASS | ČÚZK's free services give no LV contents to a program; nahlížení is CAPTCHA-guarded |
+| Title deed (LV) | the flat's **výpis z LV, pasted on its card** (or, once rejected, in the REJECTED tab), screened with Czech vocabulary — PASS / REJECTED / UNVERIFIED as in Slovakia. PASS needs part C in the text and the výpis to run on to part E (so a page cut off inside C or D can't pass), the flat's unit in part B, every entry of parts C–D to be one the screen knows, the LV number and k.ú. to match the card's, and a výpis no older than `CZ_LV_MAX_VYPIS_AGE_DAYS` (30 days, read from its "stav evidovaný k datu" line, or counted from the day it was pasted when that line is missing); the building's own LV (the number the card shows for the plot, with no units) is never taken as the flat's; a cooperative flat (its ad, or a družstvo owning it in part A) is never PASS | ČÚZK's free services give no LV contents to a program; nahlížení is CAPTCHA-guarded |
 | Cadastre lookups | ČÚZK API KN (free key: `CZ_CUZK_API_KEY`) + RÚIAN address points: the building under the pin, its LV and pending proceedings | never PASS on its own |
 | Flood | ÚÚR national map, VÚV T. G. M. Q100 flood areas (indicative) | `modules/risk_data_cz.py` |
 | Noise | OpenStreetMap proxy + 2022 strategic noise map of main roads (MZ ČR) | ≥65 dB flags the flat |
@@ -667,7 +667,8 @@ and its verdict stands, the entry shown as a soft flag.
 
 **A PASS is read again**: from the cadastre itself once it is
 `LV_PASS_RECHECK_DAYS` (30) old, and weekly (`LV_PASS_RECHECK_DEAL_DAYS`) for a
-deal in OFFER or later. The card shows when the deed was checked, with a ⚠ on
+deal in OFFER or later; a Czech one from the výpis on file. A REJECTED flat
+stays rejected when a re-check can't reach the cadastre. The card shows when the deed was checked, with a ⚠ on
 a PASS over 30 days old. **📜 Read part C** on the card shows the stored deed's
 part C with the screen's reading marked, after any marked note from part B.
 
@@ -701,7 +702,8 @@ an exekúcia / konkurz / súdny spor — or a dražba (from part C on), výkon
 záložného práva, výkon rozhodnutia, úpadok, a predbežné / neodkladné /
 zabezpečovacie opatrenie, zaistenie or a dispute over ownership —
 never passes, not even when the optional Claude read says otherwise. A
-leasing, insurance or factoring company of a banking group is not a bank. A report with no part C, or one cut short at
+leasing, insurance or factoring company of a banking group is not a bank. A deed whose part A lists no flat (the land's or the building's LV) is never
+taken as the flat's. A report with no part C, or one cut short at
 the reader's length cap (`LV_TEXT_MAX_CHARS` in `kataster_scraper.py`), is
 never called clean: it stays UNVERIFIED. Matching is inflection-aware ("začatie exekúcie",
 "záložným právom"). An easement is read within its own entry (up to the next

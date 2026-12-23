@@ -89,7 +89,8 @@ def set_lv_analysis(listing_id: str, risk_level: str, summary: str = ""):
 _LV_ROW_COLUMNS = """
     id, address_raw, district, lat, lng, coords_source,
     cadastral_area, cadastral_number, cadastral_unit_code,
-    plot_lv_number, lv_number, market, lv_status, title
+    plot_lv_number, lv_number, market, lv_status, title,
+    lv_checked_at, lv_detail
 """
 # The stages from which a tracked deal's PASS is read again weekly.
 _LATE_STAGES = ("OFFER", "NEGOTIATING", "DUE DILIGENCE", "NOTARY")
@@ -106,7 +107,8 @@ def get_pending_lv(recheck_days: int = 7, market: str | None = None,
     A PASS is read again too, once its check is `pass_days` old — or
     `deal_days` old for a deal tracked in OFFER or later — so a lien or an
     exekúcia entered since doesn't sit behind an old tick (0: never; the row's
-    lv_status says it is a re-read)."""
+    lv_status says it is a re-read). A Czech flat is read again from the výpis
+    on file, whether or not its card has an LV number."""
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=recheck_days)).isoformat()
     conn = _db.get_conn()
@@ -114,13 +116,16 @@ def get_pending_lv(recheck_days: int = 7, market: str | None = None,
         _ensure_enrichment_columns(conn)
         _ensure_market_columns(conn)
         only, params = _market_sql(conn, market)
+        _ensure_lv_documents_table(conn)
         again, again_params = "", ()
+        readable = ("(COALESCE(lv_number, '') != '' OR (market = 'cz' AND id IN "
+                    "(SELECT listing_id FROM lv_documents)))")
         if pass_days and pass_days > 0:
-            again += ("OR (lv_status IN ('PASS', 'CLEAN') AND COALESCE(lv_number, '') != '' "
+            again += (f"OR (lv_status IN ('PASS', 'CLEAN') AND {readable} "
                       "AND lv_checked_at < ?) ")
             again_params += ((now - timedelta(days=pass_days)).isoformat(),)
         if deal_days and deal_days > 0 and _has_table(conn, "deal_stages"):
-            again += ("OR (lv_status IN ('PASS', 'CLEAN') AND COALESCE(lv_number, '') != '' "
+            again += (f"OR (lv_status IN ('PASS', 'CLEAN') AND {readable} "
                       "AND lv_checked_at < ? AND id IN (SELECT listing_id FROM deal_stages "
                       f"WHERE stage IN ({','.join('?' * len(_LATE_STAGES))}))) ")
             again_params += ((now - timedelta(days=deal_days)).isoformat(), *_LATE_STAGES)
@@ -220,6 +225,18 @@ def get_lv_documents(listing_ids=None) -> dict[str, str]:
 
 def get_lv_document(listing_id: str) -> str | None:
     return get_lv_documents([listing_id]).get(listing_id)
+
+
+def get_lv_document_date(listing_id: str) -> str | None:
+    """When a flat's výpis was pasted (ISO time), or None without one."""
+    conn = _db.get_conn()
+    try:
+        _ensure_lv_documents_table(conn)
+        row = conn.execute("SELECT added_at FROM lv_documents WHERE listing_id = ?",
+                           (listing_id,)).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
 
 
 def set_flat_lv(listing_id: str, lv_number: str, cadastral_area: str = ""):

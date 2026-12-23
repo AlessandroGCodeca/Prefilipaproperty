@@ -517,6 +517,49 @@ def _part_b_notes(text: str, low: str, c_at: int) -> list[tuple[int, int]]:
         pos = max(end, label.end())
 
 
+def has_part_c(lv_text) -> bool:
+    """The text has a part C heading: one part_c_start knows ("C. ŤARCHY"
+    too), or a bare "ČASŤ C". An error or maintenance page has none."""
+    return part_c_start(lv_text) is not None or bool(
+        _PART_C_BARE_RE.search(fold(str(lv_text or ""))))
+
+
+_PART_A_RE = re.compile(r"cast\s*a(?!\w)|(?<!\w)a\s*[.:]\s*majetkov")
+
+
+def lists_no_flat(lv_text) -> bool:
+    """Part A names no flat: the deed of the land or the building, not of a
+    flat. False when the text has no parts A and B to tell by."""
+    low = fold(str(lv_text or ""))
+    a = _PART_A_RE.search(low)
+    b = _PART_B_RE.search(low, a.end()) if a else None
+    if not b:
+        return False
+    # An empty section's heading ("Byty a nebytové priestory: Bez zápisu").
+    part = re.sub(r"byt\w*\s+a\s+nebytov\w*\s+priestor\w*\s*[:\-–]?\s*(?:bez\s+zapis|ziadn|nie\s+su)\w*",
+                  " ", low[a.end():b.start()])
+    return not re.search(r"(?<!\w)byt(?:y|u|ov|e|om)?(?!\w)|(?<!\w)apartman|"
+                         r"(?<!\w)nebytov\w*\s+priestor\w*\s+c", part)
+
+
+# Words before "družstevný / družstevní" that say the flat is not held in a
+# cooperative ("nejde o družstevný byt", "nie v družstevnom", "není to
+# družstevní byt", "v bývalém družstevním domě", "postavený ako družstevný"),
+# or that it is a street's name.
+_NOT_COOP_BEFORE_RE = re.compile(
+    r"(?<!\w)(?:nie|nejde|nejedna|neni|nikoliv?|ne|povodn[eay]|puvodn[eai]|drive|byval\w*|postaven\w*|"
+    r"zo?|ulic[aei]|ul\.?)"
+    r"(?:\s+(?:je|to|sa|se|jde|o|vo?|ve|ako|jako|uz|ziadny|zadny)){0,3}\s*$")
+
+
+def says_cooperative(folded: str, coop_re: re.Pattern) -> bool:
+    """One of the ad's cooperative words is not denied right before it. The
+    adjective is `coop_re`'s group 1; its other wordings stand on their own."""
+    return any(m.group(1) is None
+               or not _NOT_COOP_BEFORE_RE.search(folded[max(0, m.start() - 40):m.start()])
+               for m in coop_re.finditer(folded))
+
+
 def _in_title_of_acquisition(low: str, at: int) -> bool:
     last = None
     for last in _TITLE_OR_NOTE_RE.finditer(low, 0, at):  # noqa: B007 (keeps the last match)
@@ -1013,6 +1056,11 @@ def _after_town(low: str) -> int:
             if _GOES_ON_RE.match(low, end):
                 return end
     return 0
+
+
+def opens_with_town(text: str) -> bool:
+    """The text opens with a town, as an address goes on after its house number."""
+    return bool(_after_town(fold(text)))
 
 
 def _silent(text: str, low: str) -> bool:

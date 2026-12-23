@@ -71,7 +71,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import database
 from config import CADASTRAL_DELAY_SEC, CADASTRAL_BACKOFF_MAX
-from modules.lv_screen import screen_lv, fold
+from modules.lv_screen import screen_lv, fold, has_part_c
 
 log = logging.getLogger(__name__)
 
@@ -447,6 +447,12 @@ def fetch_lv_text(lv_no, ku_code) -> str:
     text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", _html_unescape(text)).strip()
+    # The portal, or the proxy after a geo-block, may answer 200 with a
+    # maintenance page: no deed, and nothing to keep for 30 days.
+    if len(text) >= 50 and not has_part_c(text):
+        raise CadastreError(
+            f"no part C ('ČASŤ C: ŤARCHY') in the answer from {url} — not a readable LV "
+            f"(an error or maintenance page?)")
     if len(text) < 50:
         raise CadastreError(
             f"LV report came back empty/unusable from {url} — the report "
@@ -499,6 +505,11 @@ def _cache_get(key: str, need_lv_text: bool):
     result = json.loads(payload)
     # A cached hit without LV text can't serve a caller who wants it.
     if need_lv_text and result.get("lv") and not result.get("lv_text"):
+        return None
+    # Nor can an error page kept as a deed by an older version (a report cut
+    # at the cap may have lost its part C).
+    kept = result.get("lv_text")
+    if need_lv_text and kept and len(kept) < LV_TEXT_MAX_CHARS and not has_part_c(kept):
         return None
     result["source"] = "cache"
     return result
