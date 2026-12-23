@@ -4,8 +4,6 @@ do (database/portfolio, engine/portfolio): loan balance, equity, the last
 twelve months, tax, and the model's assumptions against your figures.
 """
 
-from datetime import date
-
 import streamlit as st
 
 from dashboard.fmt import esc
@@ -168,7 +166,8 @@ def render(v) -> None:
                         unsafe_allow_html=True)
             with st.form(f"pf_month_{f['id']}", border=False):
                 m1, m2, m3, m4 = st.columns(4)
-                today = date.today()
+                from modules.contract_draft import local_now
+                today = local_now()
                 month = m1.text_input("Month", value=f"{today.year}-{today.month:02d}",
                                       key=f"pfm_m_{f['id']}")
                 rent = m2.number_input("Rent received", min_value=0.0, step=10.0,

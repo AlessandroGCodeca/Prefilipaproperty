@@ -212,17 +212,25 @@ def test_an_old_pass_and_a_deals_week_old_pass_are_due_again(full_db):
     assert ids(pass_days=0, deal_days=7) == ["deal"]
 
 
+def _local_days_ago(n):
+    """Noon in Bratislava, `n` calendar days ago: "n days ago" counts those,
+    and 24-hour steps from now miss one on the night the clocks change."""
+    from modules.contract_draft import LOCAL_TZ, local_now
+    day = local_now().replace(tzinfo=None, hour=12, minute=0) - timedelta(days=n)
+    return LOCAL_TZ.localize(day).astimezone(timezone.utc).isoformat()
+
+
 def test_the_card_says_when_the_deed_was_checked():
     from dashboard.fmt import lv_checked_label
     assert lv_checked_label({}) == ""
-    fresh = lv_checked_label({"lv_status": "PASS", "lv_checked_at": _days_ago(2)})
+    fresh = lv_checked_label({"lv_status": "PASS", "lv_checked_at": _local_days_ago(2)})
     assert fresh.startswith("checked ") and "2 days ago" in fresh and "⚠" not in fresh
-    old = lv_checked_label({"lv_status": "PASS", "lv_checked_at": _days_ago(45)})
+    old = lv_checked_label({"lv_status": "PASS", "lv_checked_at": _local_days_ago(45)})
     assert "⚠" in old and "re-verify" in old
     # An old REJECTED is not a stale clean bill.
-    assert "⚠" not in lv_checked_label({"lv_status": "REJECTED", "lv_checked_at": _days_ago(45)})
+    assert "⚠" not in lv_checked_label({"lv_status": "REJECTED", "lv_checked_at": _local_days_ago(45)})
     assert "před 2 dny" in lv_checked_label({"lv_status": "PASS",
-                                              "lv_checked_at": _days_ago(2)}, cz=True)
+                                              "lv_checked_at": _local_days_ago(2)}, cz=True)
 
 
 # ── S2: Read part C ──────────────────────────────────────────────────────────

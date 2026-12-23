@@ -10,8 +10,6 @@ two lines a flat, 25 to a page; the page carries both and the stylesheet
 shows the one that fits (dashboard/style.py, .st-key-triage_wide/_narrow).
 """
 
-from datetime import datetime
-
 import streamlit as st
 from pandas.api.types import is_numeric_dtype
 
@@ -218,6 +216,7 @@ def render(v) -> None:
                     "fetches the portals and scores what it finds, in a few minutes.")
     else:
         from engine.financial import compute_deal_score
+        from modules.contract_draft import local_now
         emoji_map = {"GREEN": "🟢", "YELLOW": "🟡", "WHITE": "⚪", "PENDING": "⏳"}
         triage_rows = []
         for l in scored:
@@ -310,7 +309,7 @@ def render(v) -> None:
             # Built on the click, not on every rerun.
             st.download_button(
                 "⬇️ CSV", data=lambda: triage_csv(df), mime="text/csv", width="stretch",
-                file_name=f"sovereign_triage_{datetime.now():%Y-%m-%d}.csv", key="triage_csv",
+                file_name=f"sovereign_triage_{local_now():%Y-%m-%d}.csv", key="triage_csv",
                 help=f"Every row and column of this table as filtered — for your bank, "
                      f"adviser or partner. Money in {v_cur}; opens in Excel.")
         picked = wide.dataframe(

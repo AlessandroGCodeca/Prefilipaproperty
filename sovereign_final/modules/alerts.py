@@ -444,9 +444,10 @@ def _gone_line(g: dict) -> str:
     title = html.escape((g.get("title") or g.get("district") or "—")[:60])
     tag = html.escape(g["stage"]) if g.get("stage") else "★"
     days = f" · up {g['_days_listed']} days" if g.get("_days_listed") is not None else ""
+    from modules.contract_draft import to_local
     return (f"📭 <a href=\"{html.escape(g.get('url') or '', quote=True)}\">{title}</a> [{tag}]\n"
             f"    last asked {_money(g, g.get('price_eur'))}{days} · "
-            f"last seen {g['_last_seen']:%d.%m.}")
+            f"last seen {to_local(g['_last_seen']):%d.%m.}")
 
 
 def _section(title: str, lines: list, shown: int) -> tuple[str, list]:

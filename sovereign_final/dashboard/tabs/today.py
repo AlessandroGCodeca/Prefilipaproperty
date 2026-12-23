@@ -149,6 +149,8 @@ def _row(l, v, section: str) -> None:
 
 def _gone_row(g: dict) -> None:
     from dashboard.fmt import amt, safe_url
+    from modules.contract_draft import to_local
+    seen = to_local(g["_last_seen"])
     tag = g.get("stage") or "★ starred"
     days = f" · up {g['_days_listed']} days" if g.get("_days_listed") is not None else ""
     state = ("gone from its portal" if g.get("_retired") else
@@ -160,7 +162,7 @@ def _gone_row(g: dict) -> None:
             f' <span class="muted">· {esc(tag)}</span></div>'
             f'<div class="td-m">{esc(state)} · last asked {amt(g, g.get("price_eur") or 0)}'
             f'{esc(days)} · '
-            f'last seen {g["_last_seen"].day} {g["_last_seen"]:%b}</div></div>',
+            f'last seen {seen.day} {seen:%b}</div></div>',
             unsafe_allow_html=True)
     with c2:
         if g.get("url"):
@@ -227,6 +229,7 @@ def render(v) -> None:
                 "not the demo data.")
         return
     from database import get_starred, portal_health
+    from modules.contract_draft import to_local
     from engine.backtest import gone_followed
     since = since_last_visit()
     try:
@@ -237,7 +240,7 @@ def render(v) -> None:
     listings = [l for l in v.greens + v.yellows + v.whites if l.get("id") not in gone_ids]
     secs = sections(listings, v, since, get_starred())
     failed = failed_portals(portal_health(days=2))
-    local = since.astimezone()
+    local = to_local(since)      # not the server's zone: a container runs on UTC
     # "23 Nov, 12:35". The day without its zero comes from .day: strftime's
     # no-padding flag is a Linux and Mac extension that Windows rejects.
     when = f"{local.day} {local:%b, %H:%M}"

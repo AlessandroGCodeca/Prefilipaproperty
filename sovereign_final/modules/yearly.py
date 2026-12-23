@@ -51,7 +51,11 @@ def due(today: date) -> list[dict]:
                         "text": f"📅 December: collect the {today.year + 1} tax figures for "
                                 f"{name} — on 1 January the tax tables run out."})
         elif not _has_table(m, today.year) and today.month <= 3:
+            try:
+                used = markets.tax_rules(today.year, m)["year"]
+            except LookupError:
+                used = today.year - 1
             out.append({"key": f"tax-table:{m}:{today.year}:jan", "level": "warning", "market": m,
                         "text": f"📅 No {name} tax table for {today.year} yet: every score "
-                                f"still uses {today.year - 1}'s bands and limits."})
+                                f"still uses {used}'s bands and limits."})
     return out

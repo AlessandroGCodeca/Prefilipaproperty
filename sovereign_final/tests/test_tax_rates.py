@@ -210,7 +210,9 @@ def tax_of(db, lid):
         conn.close()
 
 
-def test_one_click_stores_what_is_new_and_rescores_only_what_it_moves(db):
+def test_one_click_stores_what_is_new_and_rescores_only_what_it_moves(db, monkeypatch):
+    import config
+    monkeypatch.setattr(config, "TAX_YEAR", YEAR)           # the rate in force follows the year
     score(db, ("s1", "Šamorín"), ("p1", "Pezinok"))
     assert tax_of(db, "s1") == round(60 * 1.35 / 12, 2)    # the fallback, before
     before_pezinok = tax_of(db, "p1")
