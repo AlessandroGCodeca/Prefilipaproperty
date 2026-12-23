@@ -8,7 +8,9 @@ scraping a portal or checking LVs at the same time. PipelineLock is a lock
 they both take. It lives in the database they already share: SQLite's own
 locking works across the two Docker containers, a lock file would not on
 every platform. The holder refreshes a heartbeat while it works, so a lock
-left behind by a process that died frees itself after STALE_AFTER_S.
+left behind by a process that died frees itself after STALE_AFTER_S, once it
+has been watched for CONFIRM_S: when the computer wakes, a run in progress has
+an old heartbeat too, until its next beat.
 
 The scheduler also writes STATUS_FILE at the start and end of every attempt,
 failed or not, so the dashboard can show when the pipeline last ran and
@@ -43,6 +45,9 @@ STATUS_FILE   = os.path.join(DATA_DIR, "pipeline_status.json")
 LOCAL_TZ      = pytz.timezone("Europe/Bratislava")
 HEARTBEAT_S   = 30
 STALE_AFTER_S = 300
+# How long an old heartbeat is watched for a new beat before its run counts as
+# dead: a beat's interval, and time to write it.
+CONFIRM_S     = HEARTBEAT_S + 15
 # A successful run older than this means the scheduler isn't running.
 OVERDUE_AFTER = timedelta(hours=30)
 
@@ -53,7 +58,25 @@ class PipelineBusy(Exception):
 
     def __init__(self, lock: dict):
         self.lock = lock
-        super().__init__(describe_lock(lock))
+        # Old, but not yet watched long enough to be taken over.
+        self.checking = _stale(lock)
+        super().__init__(describe_lock(lock) if not self.checking else
+                         f"{lock.get('holder') or 'Another run'} hasn't reported for over "
+                         f"{STALE_AFTER_S // 60} minutes. Checking whether it stopped, or this "
+                         f"computer was only asleep")
+
+
+class LockLost(Exception):
+    """This process's run lost the pipeline lock to another one."""
+
+
+# Set when the lock this process held was taken over; a run checks it before
+# each step (scheduler), so that two runs don't go on side by side.
+_lost = threading.Event()
+
+
+def lock_lost() -> bool:
+    return _lost.is_set()
 
 
 def describe_lock(lock: dict, now: datetime | None = None) -> str:
@@ -79,13 +102,18 @@ class PipelineLock:
     def acquire(self) -> None:
         deadline = time.monotonic() + self.wait_s
         while True:
-            busy = database.try_lock_pipeline(self.holder, self.token, STALE_AFTER_S)
+            # Taken only if it is free, or its holder has been watched long
+            # enough to be known dead.
+            busy = database.try_lock_pipeline(self.holder, self.token, float("inf"))
+            if busy and _lock_abandoned(busy):
+                busy = database.try_lock_pipeline(self.holder, self.token, STALE_AFTER_S)
             if busy is None:
                 break
             left = deadline - time.monotonic()
             if left <= 0:
                 raise PipelineBusy(busy)
             time.sleep(min(self.poll_s, left))
+        _lost.clear()
         self._beat = threading.Thread(target=self._heartbeat, daemon=True,
                                       name="pipeline-lock-heartbeat")
         self._beat.start()
@@ -103,6 +131,9 @@ class PipelineLock:
         while not self._stop.wait(HEARTBEAT_S):
             try:
                 if not database.heartbeat_pipeline_lock(self.token):
+                    if self._stop.is_set():         # released meanwhile
+                        return
+                    _lost.set()
                     log.warning("Pipeline lock lost: it went stale and was taken over.")
                     return
             except Exception as e:
@@ -166,10 +197,30 @@ def _short_time(iso: str | None, now: datetime | None = None) -> str:
     return f"{when.day} {when.strftime('%b %H:%M')}"
 
 
+# The old heartbeat this process is watching, and since when (monotonic).
+_watched: tuple[str, float] | None = None
+
+
+def _still_silent(beat: str) -> bool:
+    """Whether this old heartbeat has stood unchanged for CONFIRM_S since
+    this process first saw it."""
+    global _watched
+    now = time.monotonic()
+    if _watched is None or _watched[0] != beat:
+        _watched = (beat, now)
+    return now - _watched[1] >= CONFIRM_S
+
+
 def _lock_abandoned(lock: dict, now: datetime | None = None) -> bool:
-    """Whether the lock's heartbeat is older than STALE_AFTER_S — the next
-    PipelineLock takes it over. A row with no readable heartbeat counts as
-    kept."""
+    """Whether the lock's holder is gone, so that the next PipelineLock takes
+    it over: its heartbeat is older than STALE_AFTER_S and (unless `now` is
+    given) has been watched for CONFIRM_S without a new beat."""
+    return _stale(lock, now) and (now is not None or _still_silent(lock["heartbeat_at"]))
+
+
+def _stale(lock: dict, now: datetime | None = None) -> bool:
+    """Whether the lock's heartbeat is older than STALE_AFTER_S. A row with no
+    readable heartbeat counts as kept."""
     beat = _parse(lock.get("heartbeat_at"))
     if not beat:
         return False

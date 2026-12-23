@@ -72,7 +72,8 @@ def start(label: str, step) -> str | None:
         try:
             lock.acquire()
         except PipelineBusy as busy:
-            return f"{busy}. Try again when it has finished."
+            return f"{busy}. " + ("Try again in a minute." if busy.checking else
+                                  "Try again when it has finished.")
         _seq += 1
         job = Job(id=_seq, label=label, started=time.time())
         _job = job

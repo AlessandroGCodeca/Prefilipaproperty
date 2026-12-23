@@ -473,6 +473,8 @@ and a portal button's) records how many listings its portal returned
 (`portal_runs`), and a portal with none, or a failure, on its last 2 runs gets
 a ⚠ warning above the tabs until it returns listings again. 🧹 CLEAN STALE
 leaves such a portal's listings alone too.
+Time in which a portal wasn't read (blocked, or the computer off) doesn't
+count: of the time between two good runs, at most 7 days do.
 A nehnutelnosti listing is deactivated sooner, the moment any read of its page
 finds a grid of similar listings where the listing was — that is what a
 removed listing's URL serves.
@@ -486,7 +488,8 @@ buttons in sidebar to run manually anytime.
 
 A run **succeeds** when at least one portal was read. When all three scrapers
 fail (blocked, offline) the run is not counted as done: it is retried an hour
-later, up to three times that day, and the dashboard says so — in red at the
+later, up to three times that day (without internet, every ten minutes until
+it is back, and not counted among the three), and the dashboard says so — in red at the
 top of the page, and on the status line under PIPELINE in the sidebar, which
 always shows when the last full run (scheduled or ▶ RUN EVERYTHING) finished,
 what it found, and which steps failed. The details are in
@@ -982,7 +985,8 @@ portals, and the week's three best new deals. `ALERT_DIGEST=0` turns it off.
 
 Nothing new, no message. The first run with alerts on doesn't list the deals
 already on the dashboard; it says how many there are and alerts on new ones
-from then on. An alert Telegram didn't take goes out with the next run.
+from then on. A long day's news comes in more than one message, problems first.
+An alert Telegram didn't take goes out with the next run, a missed day included.
 Messages carry listing facts only — never your notes, buyer names or LV texts.
 
 To set it up:
@@ -1096,7 +1100,8 @@ delete it):
 Of each kind, the newest 7 days are kept, then the newest copy of each of
 the last 4 weeks and of each of the last 6 months: half a year back
 (`BACKUP_KEEP_DAILY`, `BACKUP_KEEP_WEEKLY`, `BACKUP_KEEP_MONTHLY` in `.env`).
-That is also how long an erased owner's deed text can still sit in a backup;
+That is also how long an erased owner's deed text can still sit in a backup
+(the copies saved before a restore go by then too);
 the privacy notice says so from these settings. After the copy, the database
 gets its upkeep: fresh query statistics every run, and once a month a VACUUM
 that gives back the room deleted rows left. Back up now, or put a copy back:
@@ -1113,7 +1118,11 @@ write-ahead log can't corrupt the restored database. Each new copy is opened
 and checked (SQLite's quick_check) before it counts; `python -m modules.backup
 check <file>` checks any copy. A restore refuses a damaged file, and first
 saves the live database as `backups/pre-restore-<time>.db`: restoring the wrong
-copy is undone by restoring that one. The JSON export also lists each deal's
+copy is undone by restoring that one. A live database too damaged to read is
+moved to `backups/pre-restore-<time>.damaged.db` and the copy takes its place;
+one that is only in use is left alone, and the restore says so. A restore never
+changes who can log in: the accounts stay as they are now, not as they were in
+the copy (unless there are none, or the damaged file's can't be read). The JSON export also lists each deal's
 checklist, its documents (their contents are in the .db copy) and your alert
 rules.
 

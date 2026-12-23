@@ -28,7 +28,7 @@ class TestLock:
                 raise RuntimeError("scraper blew up")
         assert database.get_pipeline_lock() is None
 
-    def test_a_dead_holder_is_taken_over(self, full_db):
+    def test_a_dead_holder_is_taken_over(self, full_db, monkeypatch):
         # A process that died mid-run leaves its row; its heartbeat stops.
         old = (datetime.now(UTC) - timedelta(seconds=ps.STALE_AFTER_S + 5)).isoformat()
         assert database.try_lock_pipeline("scheduler", "dead", ps.STALE_AFTER_S) is None
@@ -36,6 +36,11 @@ class TestLock:
         conn.execute("UPDATE pipeline_lock SET heartbeat_at=?", (old,))
         conn.commit()
         conn.close()
+        # Not at once: a computer that has just woken shows a run in progress
+        # the same way, until its next heartbeat.
+        with pytest.raises(PipelineBusy, match="Checking whether it stopped"):
+            PipelineLock("dashboard: LV").acquire()
+        monkeypatch.setattr(ps, "CONFIRM_S", 0)
         with PipelineLock("dashboard: LV"):
             assert database.get_pipeline_lock()["holder"] == "dashboard: LV"
         assert not database.heartbeat_pipeline_lock("dead")

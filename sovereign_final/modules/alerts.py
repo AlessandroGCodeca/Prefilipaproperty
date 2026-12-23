@@ -26,7 +26,8 @@ that week, the portals (S14). ALERT_DIGEST=0 turns it off.
 
 Nothing new, no message. What was sent is kept in the sent_alerts table, and
 recorded only once Telegram took the message: an alert lost to a network
-error goes out with the next run. The first run with alerts on doesn't
+error goes out with the next run, and so does a day whose run failed for
+good while Telegram couldn't be reached (keep_failure). The first run with alerts on doesn't
 message every deal already on the dashboard: it says how many there are and
 alerts from then on.
 
@@ -40,6 +41,7 @@ Off while TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is blank.
 import html
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
@@ -54,12 +56,14 @@ log = logging.getLogger("sovereign")
 API = "https://api.telegram.org/bot{token}/{method}"
 TIMEOUT_S = 20
 # Telegram refuses a message over 4,096 characters: at most this many lines
-# of each kind are listed, the rest counted — and the text is cut at
-# MESSAGE_MAX whatever it holds, so one long run can't block every later one.
+# of each kind are listed, the rest counted — and what passes MESSAGE_MAX goes
+# in a further message, so one long run can't block every later one.
 DEALS_SHOWN = 10
 CUTS_SHOWN = 10
 ISSUES_SHOWN = 8
 MESSAGE_MAX = 3900
+# A failed run kept for the next message (keep_failure) is dropped after this.
+KEPT_MAX_AGE_DAYS = 14
 # A price cut on a tracked deal older than this isn't news any more.
 CUT_MAX_AGE_DAYS = 14
 _DONE_STAGES = ("CLOSED", "PASSED")
@@ -130,6 +134,56 @@ def _mark_sent(items: list[tuple[str, str]]) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# ── A failure not told yet ────────────────────────────────────────────────────
+def _ensure_kept(conn) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS pending_alerts "
+                 "(key TEXT PRIMARY KEY, line TEXT NOT NULL, noted_at TEXT NOT NULL)")
+
+
+def _failure_key(market: str, status: dict) -> str:
+    return f"run:{market}:{status.get('finished_at')}"
+
+
+def keep_failure(market: str, status: dict) -> None:
+    """Keep the failure in `status` for the next message: a new day's run is
+    about to write over it, and Telegram may have been as unreachable as the
+    portals. One you were told about isn't told again (its key)."""
+    if not (enabled() and config.ALERT_FAILURES):
+        return
+    try:
+        day = f" of {datetime.fromisoformat(status['slot']):%d.%m.}"
+    except (KeyError, TypeError, ValueError):
+        day = ""
+    line = (f"❌ The {market.upper()} run{day} failed, and that day was missed: "
+            f"{html.escape(str(status.get('error') or 'unknown error'))[:200]}")
+    conn = _db.get_conn()
+    try:
+        _ensure_kept(conn)
+        conn.execute("INSERT OR IGNORE INTO pending_alerts (key, line, noted_at) VALUES (?,?,?)",
+                     (_failure_key(market, status), line, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def kept_failures(told: set[str]) -> list[tuple[str, str]]:
+    """The (key, line) of each kept failure not in `told`; the others, and
+    those too old to be news, are dropped."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=KEPT_MAX_AGE_DAYS)).isoformat()
+    conn = _db.get_conn()
+    try:
+        _ensure_kept(conn)
+        rows = conn.execute("SELECT key, line, noted_at FROM pending_alerts "
+                            "ORDER BY noted_at").fetchall()
+        kept = [(r[0], r[1]) for r in rows if r[0] not in told and r[2] >= cutoff]
+        done = {r[0] for r in rows} - {k for k, _line in kept}
+        conn.executemany("DELETE FROM pending_alerts WHERE key = ?", [(k,) for k in done])
+        conn.commit()
+    finally:
+        conn.close()
+    return kept
 
 
 # ── What is worth a message ───────────────────────────────────────────────────
@@ -291,7 +345,7 @@ def problems() -> list[tuple[str, str]]:
         # set; a dashboard run's is final (nothing retries it).
         if st.get("state") == "failed" and (not st.get("next_retry_at")
                                              or st.get("trigger") == "dashboard"):
-            out.append((f"run:{m}:{st.get('finished_at')}",
+            out.append((_failure_key(m, st),
                         f"❌ {m.upper()} run failed: {html.escape(str(st.get('error') or 'unknown error'))[:200]}"))
     for q in _db.quiet_portals():
         since = (q.get("last_good_at") or "never")[:10]
@@ -357,39 +411,75 @@ def _gone_line(g: dict) -> str:
             f"last seen {g['_last_seen']:%d.%m.}")
 
 
-def _section(parts: list, title: str, lines: list, shown: int) -> None:
-    if not lines:
-        return
-    parts.append(f"<b>{title}</b>")
-    parts += lines[:shown]
+def _section(title: str, lines: list, shown: int) -> tuple[str, list]:
+    """(title, lines): each line with what sending it tells you of (its
+    sent_alerts rows). The last one counts, and stands for, those past
+    `shown`."""
+    out = lines[:shown]
     if len(lines) > shown:
-        parts.append(f"…and {len(lines) - shown} more on the dashboard.")
+        out.append((f"…and {len(lines) - shown} more on the dashboard.",
+                    [mark for _line, marks in lines[shown:] for mark in marks]))
+    return title, out
+
+
+def _length(text: str) -> int:
+    """A message's length as Telegram counts it: without its tags and links,
+    an emoji as two."""
+    return len(html.unescape(re.sub(r"<[^>]*>", "", text)).encode("utf-16-le")) // 2
+
+
+def _deal_marks(l: dict) -> list[tuple[str, str]]:
+    return [("deal", _deal_key(l))] + ([("deal-green", _deal_key(l))]
+                                       if l["_class"] == "GREEN" else [])
+
+
+def _split(head: str, sections: list[tuple[str, list]]) -> list[tuple[str, list]]:
+    """The sections as messages of at most MESSAGE_MAX, each starting with
+    `head` and cut between whole lines (a cut tag would be refused): [(text,
+    the marks of its lines)]."""
+    messages, parts, marks = [], [head], []
+    size = _length(head)
+    for title, lines in sections:
+        for n, (line, told) in enumerate(lines):
+            new = [f"<b>{title}</b>", line] if n == 0 else [line]
+            if len(parts) > 1 and size + sum(_length(p) + 1 for p in new) > MESSAGE_MAX:
+                messages.append(("\n".join(parts), marks))
+                parts, marks, size = [head], [], _length(head)
+                new = [f"<b>{title}{' (continued)' if n else ''}</b>", line]
+            parts += new
+            marks = marks + told
+            size += sum(_length(p) + 1 for p in new)
+    return [*messages, ("\n".join(parts), marks)]
 
 
 def build_message(deals, cuts, issues, now: datetime | None = None,
                   now_green=(), recut=(), gone=()) -> str:
-    """The message: new deals, deals that turned GREEN, deals cut again,
-    price cuts on tracked deals, problems — each section capped, and the
-    whole cut at MESSAGE_MAX (Telegram's limit is 4,096 characters)."""
+    """The first (most days the only) message of build_messages()."""
+    return build_messages(deals, cuts, issues, now, now_green, recut, gone)[0][0]
+
+
+def build_messages(deals, cuts, issues, now: datetime | None = None,
+                   now_green=(), recut=(), gone=()) -> list[tuple[str, list]]:
+    """What there is to tell: problems, new deals, deals that turned GREEN,
+    deals cut again, price cuts on tracked deals, flats gone — each section
+    capped, in as many messages as Telegram's limit asks for. Each comes with
+    the (kind, key) rows to record once Telegram took it."""
     now = now or datetime.now(timezone.utc)
     from modules.contract_draft import to_local
-    parts = [f"🏛 <b>MFC PROPERTY</b> · {to_local(now.isoformat()):%d.%m. %H:%M}"]
-    _section(parts, f"{len(deals)} new deal{'s' if len(deals) != 1 else ''}",
-             [_deal_line(l) for l in deals], DEALS_SHOWN)
-    _section(parts, "Now GREEN", [_deal_line(l) for l in now_green], DEALS_SHOWN)
-    _section(parts, "Cut since you were told", [_deal_line(l) for l in recut], DEALS_SHOWN)
-    _section(parts, "Price cuts on deals you track", [_cut_line(t) for t in cuts], CUTS_SHOWN)
-    _section(parts, "Gone from the portals: sold or withdrawn?", [_gone_line(g) for g in gone],
-             CUTS_SHOWN)
-    _section(parts, "Needs a look", [line for _key, line in issues], ISSUES_SHOWN)
-    out, size = [], 0
-    for part in parts:              # whole lines only: a cut tag would be refused
-        if size + len(part) + 1 > MESSAGE_MAX:
-            out.append("…more on the dashboard.")
-            break
-        out.append(part)
-        size += len(part) + 1
-    return "\n".join(out)
+    sections = [
+        _section("Needs a look", [(line, [("issue", k)]) for k, line in issues], ISSUES_SHOWN),
+        _section(f"{len(deals)} new deal{'s' if len(deals) != 1 else ''}",
+                 [(_deal_line(l), _deal_marks(l)) for l in deals], DEALS_SHOWN),
+        _section("Now GREEN", [(_deal_line(l), [("deal-green", _deal_key(l))])
+                               for l in now_green], DEALS_SHOWN),
+        _section("Cut since you were told", [(_deal_line(l), [("deal-cut", l["_key"])])
+                                             for l in recut], DEALS_SHOWN),
+        _section("Price cuts on deals you track", [(_cut_line(t), [("cut", t.get("_key"))])
+                                                   for t in cuts], CUTS_SHOWN),
+        _section("Gone from the portals: sold or withdrawn?",
+                 [(_gone_line(g), [("gone", g["id"])]) for g in gone], CUTS_SHOWN),
+    ]
+    return _split(f"🏛 <b>MFC PROPERTY</b> · {to_local(now.isoformat()):%d.%m. %H:%M}", sections)
 
 
 # ── The pipeline's step ───────────────────────────────────────────────────────
@@ -439,18 +529,20 @@ def _run_news() -> str:
     done = _sent("issue")
     issues = [(k, line) for k, line in (problems() if config.ALERT_FAILURES else [])
               if k not in done]
+    if config.ALERT_FAILURES:
+        issues = [i for i in kept_failures(done)
+                  if i[0] not in {k for k, _line in issues}] + issues
     # The yearly tax-table reminder (modules/yearly), once each.
     issues += [(r["key"], r["text"]) for r in _reminders() if r["key"] not in done]
     gone = gone_news()
     if not (new or now_green or recut or cuts or issues or gone):
         return "nothing new"
-    send(build_message(new, cuts, issues, now_green=now_green, recut=recut, gone=gone))
-    _mark_sent([("deal", _deal_key(l)) for l in new]
-               + [("deal-green", _deal_key(l)) for l in new + now_green if l["_class"] == "GREEN"]
-               + [("deal-cut", l["_key"]) for l in recut]
-               + [("cut", t["_key"]) for t in cuts]
-               + [("issue", k) for k, _line in issues]
-               + [("gone", g["id"]) for g in gone])
+    # Each recorded once Telegram took it: when a later one fails, the next
+    # run sends only what is left.
+    for text, marks in build_messages(new, cuts, issues, now_green=now_green, recut=recut,
+                                      gone=gone):
+        send(text)
+        _mark_sent(marks)
     return (f"sent: {len(new)} deal(s), {len(now_green)} now GREEN, {len(recut)} cut again, "
             f"{len(gone)} gone, {len(cuts)} tracked cut(s), {len(issues)} issue(s)")
 
@@ -462,14 +554,14 @@ def _local(now: datetime) -> datetime:
 
 
 def digest_key(now: datetime) -> str | None:
-    """This week's digest key when one is due now, else None: on or after
-    ALERT_DIGEST_DAY in the local week, not sent yet."""
+    """The key of the latest ALERT_DIGEST_DAY's digest (the ISO week that day
+    is in), else None once it was sent. It is due until then: with a Sunday
+    digest and no run that Sunday, Monday's run sends it."""
     if not config.ALERT_DIGEST:
         return None
-    local = _local(now)
-    if local.weekday() < config.ALERT_DIGEST_DAY:
-        return None
-    year, week, _ = local.isocalendar()
+    today = _local(now).date()
+    day = today - timedelta(days=(today.weekday() - config.ALERT_DIGEST_DAY) % 7)
+    year, week, _ = day.isocalendar()
     key = f"{year}-W{week:02d}"
     return None if key in _sent("digest") else key
 

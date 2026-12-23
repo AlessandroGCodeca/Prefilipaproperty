@@ -129,7 +129,8 @@ class TestMarkDuplicates:
         assert db.mark_duplicates() == 2
         assert self._state(full_db) == {"n1": ("n1", 1), "t1": ("n1", 1), "b1": (None, None)}
 
-    def test_the_flag_goes_when_the_rejected_copy_does(self, full_db):
+    def test_the_flag_stays_when_the_rejected_copy_is_taken_down(self, full_db):
+        # The flat's title deed failed, whoever still advertises it.
         db.upsert_listing(make_listing("n1", source="nehnutelnosti", price_eur=150_000, size_m2=60))
         db.upsert_listing(make_listing("t1", source="topreality", price_eur=149_000, size_m2=60))
         self._set_lv(full_db, "t1", "REJECTED")
@@ -139,7 +140,7 @@ class TestMarkDuplicates:
         c.commit()
         c.close()
         db.mark_duplicates()
-        assert self._state(full_db)["n1"] == (None, None)
+        assert self._state(full_db)["n1"] == (None, 1)
 
     def test_the_verified_copy_is_the_primary(self, full_db):
         db.upsert_listing(make_listing("n1", source="nehnutelnosti", price_eur=150_000, size_m2=60))
