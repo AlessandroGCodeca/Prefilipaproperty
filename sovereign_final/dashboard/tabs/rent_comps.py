@@ -83,20 +83,19 @@ def _waiting_cz(comps: list[dict]) -> None:
 
 
 def _by_type() -> None:
-    """The comps by flat type: rooms, furnishing, the rate in use, days to let."""
+    """The comps by flat type: rooms, furnishing, the rate in use."""
     from engine.rent_comps import ROOMS_MIN_SAMPLE, rooms_table
     rows = rooms_table()
     if not rows:
         return
     st.markdown('<div class="muted" style="margin-top:10px">BY FLAT TYPE — €/m² as asked, '
-                'unfurnished and furnished; days an ad stays up before it is let</div>',
+                'unfurnished and furnished</div>',
                 unsafe_allow_html=True)
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                  column_config={c: st.column_config.NumberColumn(format="%.2f") for c in
                                 ("Unfurnished €/m²", "Furnished €/m²", "In use €/m²")})
     st.caption(f"A flat type with {ROOMS_MIN_SAMPLE}+ comps of its own is scored on them; "
-               "the rest on the district's rate × a fixed rooms factor. Days to let: ads that "
-               "were first seen after tracking began and have since gone.")
+               "the rest on the district's rate × a fixed rooms factor.")
 
 
 def render(v) -> None:

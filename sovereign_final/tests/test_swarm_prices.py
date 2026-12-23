@@ -357,3 +357,21 @@ def test_a_score_a_flat_abroad_already_has_is_dropped(full_db):
     conn.commit()
     conn.close()
     assert run_scoring() == 0 and _score("es") is None
+
+
+# ── No "days to let" from ads that were only pushed down the results ─────────
+def test_the_rent_comps_claim_no_days_to_let(full_db):
+    import database
+    from engine.rent_comps import rebuild_rent_comps, rooms_table, type_note
+    # Seen on one day, then pushed off the pages the scraper reads.
+    for i, (first, last) in enumerate([(30, 0)] + [(20, 19)] * 4 + [(2, 0)] * 4):
+        database.upsert_rental({
+            "id": f"r{i}", "source": "bazos", "url": f"https://x/{i}", "title": "byt",
+            "rent_eur": 500.0, "size_m2": 50.0, "rooms": 2, "district": "Žilina",
+            "rent_key": "žilina", "energies_included": 0, "furnished": "unfurnished",
+            "scraped_at": _iso(first), "last_seen_at": _iso(last)})
+    rebuild_rent_comps()
+    rows = rooms_table()
+    assert rows and all("Days to let" not in r for r in rows)
+    note = type_note("Žilina", 2, rows)
+    assert "rental comps" in note and "days" not in note

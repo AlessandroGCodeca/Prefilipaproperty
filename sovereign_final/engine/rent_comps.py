@@ -30,8 +30,7 @@ by rooms (1, 2, 3, 4+). Where one type has ROOMS_MIN_SAMPLE comps of its own,
 its median (furnishing still normalised away) is blended with that type's
 baseline and replaces the district rate × the fixed rooms multiplier for
 flats of that type — under the key "<key>#r<rooms>" in the rates. The split
-by furnishing is shown, not scored. time_to_let() is how long rental ads of
-a type stay up: the days between first and last seen, of ads gone for good.
+by furnishing is shown, not scored.
 """
 
 from __future__ import annotations
@@ -62,8 +61,6 @@ _MAX_EUR_PER_M2 = 45.0
 RESCORE_THRESHOLD = 0.02
 # Comps a flat type needs before its own rate replaces the rooms multiplier.
 ROOMS_MIN_SAMPLE = 6
-# A rental ad unseen this many days before the newest sighting is gone (let).
-GONE_AFTER_DAYS = 5
 
 
 def _fold(text: str) -> str:
@@ -245,30 +242,6 @@ def rates_by_rooms(comps: dict[tuple[str, int], dict]) -> dict[str, float]:
     return out
 
 
-def time_to_let(rentals: list[dict], min_n: int = 3) -> dict[tuple[str, int], dict]:
-    """{(key, rooms band): {n, median_days}} — how long ads gone for good
-    stayed up. An ad already up when tracking began is left out (its start
-    is unknown), as is one still up."""
-    seen = [r for r in rentals if r.get("scraped_at") and r.get("last_seen_at")]
-    if not seen:
-        return {}
-    parse = datetime.fromisoformat
-    newest = max(parse(r["last_seen_at"]) for r in seen)
-    first = min(parse(r["scraped_at"]) for r in seen)
-    groups: dict[tuple[str, int], list[float]] = {}
-    for r in seen:
-        start, last = parse(r["scraped_at"]), parse(r["last_seen_at"])
-        if (newest - last).days < GONE_AFTER_DAYS or (start - first).days < 2:
-            continue
-        key = r.get("rent_key")
-        if not key or key == "default":
-            continue
-        groups.setdefault((key, room_band(r.get("rooms"))), []).append(
-            max((last - start).total_seconds() / 86400, 0.0))
-    return {k: {"n": len(v), "median_days": round(statistics.median(v))}
-            for k, v in groups.items() if len(v) >= min_n}
-
-
 def rates_from_comps(comps: dict[str, dict]) -> dict[str, float]:
     """{key: blended €/m²} for every key with enough comps."""
     from engine.financial import baseline_rent
@@ -433,8 +406,11 @@ def comps_table() -> list[dict]:
 
 def rooms_table(max_age_days: int = RENT_COMP_MAX_AGE_DAYS) -> list[dict]:
     """Rows for the dashboard, one per district key and flat type: the comps,
-    the unfurnished and furnished €/m² as asked, the rate scoring uses, and
-    how long such ads stay up."""
+    the unfurnished and furnished €/m² as asked, and the rate scoring uses.
+
+    Not how long the ads stay up: the scraper reads only the newest result
+    pages, so an ad unseen for days was pushed down, not let, and the figure
+    came out near one day where ads stay for weeks."""
     from database import get_conn, _has_table
     from engine.financial import _rooms_multiplier, baseline_rent
     conn = get_conn()
@@ -442,9 +418,6 @@ def rooms_table(max_age_days: int = RENT_COMP_MAX_AGE_DAYS) -> list[dict]:
         if not _has_table(conn, "rental_listings"):
             return []
         active = _active_rentals(conn, max_age_days)
-        everyone = [dict(r) for r in conn.execute(
-            "SELECT rent_key, rooms, scraped_at, last_seen_at FROM rental_listings WHERE 1=1"
-            + _sk_rows(conn, "rental_listings")).fetchall()]
     except sqlite3.Error as e:
         log.warning("Rent comps by type not read: %s: %s", type(e).__name__, e)
         return []
@@ -452,7 +425,6 @@ def rooms_table(max_age_days: int = RENT_COMP_MAX_AGE_DAYS) -> list[dict]:
         conn.close()
     comps = aggregate_by_rooms(active)
     rates = rates_by_rooms(comps)
-    days = time_to_let(everyone)
     label = {1: "1 room", 2: "2 rooms", 3: "3 rooms", 4: "4+ rooms"}
     rows = []
     for (key, band), c in sorted(comps.items(), key=lambda kv: (kv[0][0], kv[0][1])):
@@ -464,19 +436,17 @@ def rooms_table(max_age_days: int = RENT_COMP_MAX_AGE_DAYS) -> list[dict]:
             "In use €/m²": rates.get(f"{key}#r{band}",
                                      round(baseline_rent(key) * _rooms_multiplier(band), 2)),
             "Source": "this type's comps" if f"{key}#r{band}" in rates else "district × rooms factor",
-            "Days to let": (days.get((key, band)) or {}).get("median_days"),
         })
     return rows
 
 
 def type_note(district: str, rooms, table: list[dict] | None = None) -> str:
-    """One line for a card: this flat type's comps and time to let, or "".
+    """One line for a card: this flat type's comps, or "".
     `table` is rooms_table() when the caller has it already."""
     from engine.financial import match_rent_key
     key, band = match_rent_key(district or ""), room_band(rooms)
     for r in (rooms_table() if table is None else table):
         if r["District key"] == key and r["Flat"].startswith(str(band)):
-            days = f" · ads stay up ~{r['Days to let']} days" if r["Days to let"] else ""
             return (f"{r['Flat']} in {key}: {r['Comps']} rental comps, "
-                    f"€{r['In use €/m²']:.2f}/m² in use ({r['Source']}){days}")
+                    f"€{r['In use €/m²']:.2f}/m² in use ({r['Source']})")
     return ""
